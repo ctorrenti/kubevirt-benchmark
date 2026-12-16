@@ -1,0 +1,177 @@
+"""p10/p50/p90 in datasource-clone, disk-ops and chaos-benchmark summaries."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from utils import common
+
+
+def load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+disk_ops = load("disk_ops", "disk-ops-benchmark/measure-disk-ops.py")
+chaos = load("chaos", "chaos-benchmark/measure-chaos.py")
+
+# 10 values 1..10 -> nearest rank: p10=1, p50=5, p90=9
+SERIES = [float(i) for i in range(1, 11)]
+
+
+class DatasourceCloneTests(unittest.TestCase):
+    def test_summary_json_and_csv_have_p10(self):
+        results = [(f"ns{i}", float(i), float(i), float(i), True) for i in range(1, 11)]
+        with tempfile.TemporaryDirectory() as d:
+            paths = common.save_results(SimpleNamespace(namespace_prefix="x", start=1, end=10), results, base_dir=d)
+            summary = json.load(open(paths[2]))
+            header = open(paths[3]).readline().strip().split(",")
+        running = next(m for m in summary["metrics"] if m["metric"] == "running_time_sec")
+        self.assertEqual((running["p10"], running["p50"], running["p90"]), (1, 5, 9))
+        self.assertIn("p10", header)
+
+    def test_console_table_prints_percentiles(self):
+        results = [(f"ns{i}", float(i), float(i), float(i), True) for i in range(1, 11)]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            common.print_summary_table(results)
+        text = out.getvalue()
+        self.assertIn("P10/P50/P90 Running:    1.00s / 5.00s / 9.00s", text)
+        self.assertIn("P10/P50/P90 Clone:      1.00s / 5.00s / 9.00s", text)
+
+
+class DiskOpsTests(unittest.TestCase):
+    def test_aggregate_has_percentiles_next_to_avg(self):
+        rows = [{"namespace": f"n{i}", "operation": "hotplug", "success": True, "disks_attached": 1,
+                 "disks_validated": 1, "api_attach_time": v, "volume_ready_time": v,
+                 "validation_time": v, "total_time": v} for i, v in enumerate(SERIES)]
+        hp = disk_ops.aggregate_results(rows, {})["hotplug"]
+        self.assertEqual(hp["avg_total_time"], 5.5)
+        self.assertEqual((hp["p10_total_time"], hp["p50_total_time"], hp["p90_total_time"]), (1, 5, 9))
+        self.assertEqual(hp["p90_api_attach_time"], 9)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            disk_ops.print_summary({"hotplug": hp}, mock.Mock())
+        self.assertIn("P10/P50/P90 Total: 1.00 / 5.00 / 9.00s", out.getvalue())
+
+    def test_unplug_and_empty_sections(self):
+        rows = [{"namespace": "n", "operation": "unplug", "success": True, "disks_removed": 1, "total_time": 3.0}]
+        summary = disk_ops.aggregate_results(rows, {})
+        self.assertEqual(summary["unplug"]["p50_total_time"], 3.0)
+        self.assertIsNone(summary["hotplug"])
+
+
+class ChaosTests(unittest.TestCase):
+    def test_summarize_durations(self):
+        s = common.summarize_durations(SERIES)
+        self.assertEqual((s["count"], s["avg"], s["p10"], s["p50"], s["p90"], s["max"]), (10, 5.5, 1, 5, 9, 10))
+        self.assertIsNone(common.summarize_durations([])["p50"])
+
+    def test_timings_are_saved_to_json_and_csv(self):
+        results = {"total_vms": 1, "data_volumes_per_vm": 1, "duration_str": "10.00s (0.17 minutes)",
+                   "timings": {"resize_volume": common.summarize_durations(SERIES)}}
+        with tempfile.TemporaryDirectory() as d:
+            out = common.save_capacity_results(results, d, "drv")
+            detailed = json.load(open(os.path.join(out, "chaos_benchmark_results.json")))
+            summary = json.load(open(os.path.join(out, "summary_chaos_benchmark.json")))
+            csv_text = open(os.path.join(out, "chaos_benchmark_timings.csv")).read()
+        self.assertEqual(detailed["timings"]["resize_volume"]["p90"], 9)
+        self.assertEqual(summary["timings"]["resize_volume"]["p50"], 5)
+        self.assertIn("resize_volume,10,5.5,1.0,10.0,1.0,5.0,9.0", csv_text)
+
+    def test_wait_records_per_vm_durations_from_given_start(self):
+        since = {"a": 100.0, "b": 100.0}
+        durations = {}
+        with mock.patch.object(chaos, "wait_for_vm_running", return_value=(True, "")), \
+                mock.patch.object(chaos.time, "time", return_value=107.0):
+            ok, bad, _ = chaos.wait_for_vms_running_concurrent(
+                ["a", "b"], "ns", mock.Mock(), since=since, durations_out=durations)
+        self.assertEqual((sorted(ok), bad), (["a", "b"], []))
+        self.assertEqual(durations, {"a": 7.0, "b": 7.0})
+
+    def test_summary_report_lists_timings(self):
+        results = {"timings": {"clone_volume": common.summarize_durations(SERIES)}}
+        logger = mock.Mock()
+        chaos.print_test_summary(results, [], logger)
+        logged = "\n".join(c.args[0] for c in logger.info.call_args_list)
+        self.assertIn("clone_volume", logged)
+        self.assertIn("Operation Timings", logged)
+
+
+class DashboardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.has_pandas = importlib.util.find_spec("pandas") is not None
+        stubbed = not cls.has_pandas
+        if stubbed:  # the HTML builders under test do not use pandas; only the module import does
+            import types
+            stub = types.ModuleType("pandas")
+            stub.DataFrame = type("DataFrame", (), {})
+            sys.modules["pandas"] = stub
+        try:
+            cls.dash = load("generate_dashboard", "dashboard/generate_dashboard.py")
+        finally:
+            if stubbed:
+                del sys.modules["pandas"]
+
+    def test_summary_table_shows_percentiles_when_present(self):
+        if not self.has_pandas:
+            self.skipTest("pandas not installed")
+        summary = {"metrics": [{"metric": "running_time_sec", "avg": 5.5, "max": 10, "min": 1,
+                                "p10": 1, "p50": 5, "p90": 9, "count": 10}]}
+        df, _, _ = self.dash.summary_to_df(summary)
+        self.assertEqual(list(df.columns), ["Metric", "Average (s)", "Max (s)", "Min (s)",
+                                            "P10 (s)", "P50 (s)", "P90 (s)", "Count"])
+        self.assertEqual(df.iloc[0]["P90 (s)"], 9)
+
+    def test_summary_table_unchanged_for_old_results(self):
+        if not self.has_pandas:
+            self.skipTest("pandas not installed")
+        summary = {"metrics": [{"metric": "running_time_sec", "avg": 5.5, "max": 10, "min": 1, "count": 10}]}
+        df, _, _ = self.dash.summary_to_df(summary)
+        self.assertEqual(list(df.columns), ["Metric", "Average (s)", "Max (s)", "Min (s)", "Count"])
+
+    def test_chaos_timings_table(self):
+        timings = {"resize_volume": common.summarize_durations(SERIES)}
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "summary_chaos_benchmark.json").write_text(json.dumps(
+                {"total_vms": 1, "total_pvcs": 2, "iterations_completed": 1, "timings": timings}))
+            (folder / "chaos_benchmark_results.json").write_text(json.dumps({"config": {}, "results": {}}))
+            html = self.dash.build_capacity_content(folder, "u")
+            self.assertIn("Operation Timings", html)
+            self.assertIn("Resize Volume", html)
+            (folder / "summary_chaos_benchmark.json").write_text(json.dumps({"total_vms": 1}))
+            self.assertNotIn("Operation Timings", self.dash.build_capacity_content(folder, "u"))
+
+    def test_disk_ops_percentile_rows_and_old_results(self):
+        rows = [{"namespace": f"n{i}", "operation": "hotplug", "success": True, "disks_attached": 1,
+                 "disks_validated": 1, "api_attach_time": v, "volume_ready_time": v,
+                 "validation_time": v, "total_time": v} for i, v in enumerate(SERIES)]
+        new = disk_ops.aggregate_results(rows, {})
+        old = json.loads(json.dumps(new, default=str))
+        for k in [k for k in old["hotplug"] if k.startswith(("p10_", "p50_", "p90_"))]:
+            del old["hotplug"][k]
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
+            html = self.dash.build_disk_ops_content(folder, "u")
+            self.assertIn("Total Time P10 / P50 / P90", html)
+            self.assertIn("1.000 / 5.000 / 9.000 s", html)
+            (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
+            self.assertNotIn("P10 / P50 / P90", self.dash.build_disk_ops_content(folder, "u"))
+
+
+if __name__ == "__main__":
+    unittest.main()

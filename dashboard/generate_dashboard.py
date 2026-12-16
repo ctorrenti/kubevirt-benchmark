@@ -161,15 +161,22 @@ def summary_to_df(summary_json):
             continue
 
         # Apply friendly names and rounding
-        rows.append({
+        row = {
             "Metric": LABEL_MAP.get(metric, metric),
             "Average (s)": round(m.get("avg", 0), 2) if m.get("avg") is not None else None,
             "Max (s)": round(m.get("max", 0), 2) if m.get("max") is not None else None,
             "Min (s)": round(m.get("min", 0), 2) if m.get("min") is not None else None,
-            "Count": m.get("count", ""),
-        })
+        }
+        # Percentiles exist only in newer results; older summaries simply lack the columns
+        for key, label in (("p10", "P10 (s)"), ("p50", "P50 (s)"), ("p90", "P90 (s)")):
+            row[label] = round(m[key], 2) if m.get(key) is not None else None
+        row["Count"] = m.get("count", "")
+        rows.append(row)
 
     df = pd.DataFrame(rows)
+    # Drop percentile columns when no metric has them (results from before they were recorded)
+    df = df.drop(columns=[c for c in ("P10 (s)", "P50 (s)", "P90 (s)")
+                          if c in df.columns and df[c].isna().all()])
     total_info = {
         "total_vms": summary_json.get("total_vms"),
         "successful": summary_json.get("successful"),
@@ -488,6 +495,34 @@ def build_capacity_content(folder: Path, uid: str) -> str:
     </table>
     """
 
+    # Per-operation timings (newer results only)
+    timings = (capacity_summary or {}).get("timings") or (capacity_results or {}).get("timings") or {}
+    timing_names = {
+        "create_vm_to_running": "Create VM to Running",
+        "resize_volume": "Resize Volume",
+        "clone_volume": "Clone Volume",
+        "restart_vm_to_running": "Restart VM to Running",
+        "snapshot_ready": "Snapshot Ready",
+    }
+    timing_rows = ""
+    for op, st in timings.items():
+        if not st.get("count"):
+            continue
+        timing_rows += (
+            f"<tr><th>{timing_names.get(op, op)}</th><td>{st['count']}</td>"
+            f"<td>{st['avg']:,.2f}</td><td>{st['p10']:,.2f}</td><td>{st['p50']:,.2f}</td>"
+            f"<td>{st['p90']:,.2f}</td><td>{st['max']:,.2f}</td></tr>"
+        )
+    timings_html = ""
+    if timing_rows:
+        timings_html = f"""
+      <h4 class="mt-4">Operation Timings (s)</h4>
+      <table class="table table-bordered table-striped w-auto">
+        <thead class="table-dark"><tr><th>Operation</th><th>Count</th><th>Avg</th><th>P10</th><th>P50</th><th>P90</th><th>Max</th></tr></thead>
+        <tbody>{timing_rows}</tbody>
+      </table>
+        """
+
     # Phases skipped
     phases_skipped = capacity_results.get("phases_skipped", []) if capacity_results else []
     phases_html = ", ".join(phases_skipped) if phases_skipped else "None"
@@ -502,7 +537,7 @@ def build_capacity_content(folder: Path, uid: str) -> str:
 
       <h4 class="mt-4">Test Results</h4>
       {results_table}
-
+      {timings_html}
       <p><strong>Phases Skipped:</strong> {phases_html}</p>
     </div>
     """
@@ -1408,6 +1443,13 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     </div>
     """
 
+    def pct_row(label, d, key):
+        """'P10 / P50 / P90' row; blank for results recorded before percentiles existed."""
+        cells = [d.get(f"p{p}_{key}") for p in (10, 50, 90)]
+        if any(c is None for c in cells):
+            return ""
+        return f"<tr><th>{label} P10 / P50 / P90</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
+
     # Operation summary tables
     def op_table(title, d, extra_rows=""):
         if not d:
@@ -1420,6 +1462,7 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         <tr><th>Successful</th><td><span class="badge {badge}">{success}/{count}</span></td></tr>
         {extra_rows}
         <tr><th>Avg Total Time</th><td>{d.get('avg_total_time', 0):.3f} s</td></tr>
+        {pct_row('Total Time', d, 'total_time')}
         """
         return f"""
         <div class="col-md-4">
@@ -1438,6 +1481,8 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Avg API Attach</th><td>{hotplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg Volume Ready</th><td>{hotplug.get('avg_volume_ready_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{hotplug.get('avg_validation_time', 0):.3f} s</td></tr>
+    {pct_row('API Attach', hotplug, 'api_attach_time')}
+    {pct_row('Volume Ready', hotplug, 'volume_ready_time')}
     """ if hotplug else ""
 
     cp_extra = f"""
@@ -1446,6 +1491,8 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Avg API Attach</th><td>{coldplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg VM Boot</th><td>{coldplug.get('avg_vm_boot_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{coldplug.get('avg_validation_time', 0):.3f} s</td></tr>
+    {pct_row('API Attach', coldplug, 'api_attach_time')}
+    {pct_row('VM Boot', coldplug, 'vm_boot_time')}
     """ if coldplug else ""
 
     up_extra = f"""

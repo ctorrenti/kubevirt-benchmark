@@ -34,7 +34,7 @@ from utils.common import (
     get_vm_status, restart_vm, resize_pvc, wait_for_pvc_resize,
     create_vm_snapshot, wait_for_snapshot_ready, delete_vm_snapshot,
     get_pvc_size, get_vm_volume_names, Colors, save_capacity_results,
-    parse_size_to_bytes, format_size_bytes
+    parse_size_to_bytes, format_size_bytes, summarize_durations
 )
 
 # Default configuration
@@ -427,24 +427,34 @@ def wait_for_vm_running(vm_name: str, namespace: str, logger, timeout: int = 180
 
 def wait_for_vms_running_concurrent(vm_names: List[str], namespace: str, logger,
                                      timeout: int = 1800, scheduling_timeout: int = 120,
-                                     concurrency: int = 10) -> Tuple[List[str], List[str], str]:
-    """Wait for multiple VMs concurrently. Returns (successful, failed, failure_reason)."""
+                                     concurrency: int = 10, since: Optional[Dict[str, float]] = None,
+                                     durations_out: Optional[Dict[str, float]] = None
+                                     ) -> Tuple[List[str], List[str], str]:
+    """
+    Wait for multiple VMs concurrently. Returns (successful, failed, failure_reason).
+
+    If `since` (vm -> start timestamp) and `durations_out` are given, the seconds from
+    that start until each VM reached Running are stored in durations_out.
+    """
     successful = []
     failed = []
     failure_reason = ''
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        futures = {
-            executor.submit(wait_for_vm_running, vm, namespace, logger, timeout, scheduling_timeout): vm
-            for vm in vm_names
-        }
+        def wait_and_stamp(vm):
+            result = wait_for_vm_running(vm, namespace, logger, timeout, scheduling_timeout)
+            return result, time.time()
+
+        futures = {executor.submit(wait_and_stamp, vm): vm for vm in vm_names}
 
         for future in as_completed(futures):
             vm_name = futures[future]
             try:
-                success, reason = future.result()
+                (success, reason), finished_at = future.result()
                 if success:
                     successful.append(vm_name)
+                    if since is not None and durations_out is not None and vm_name in since:
+                        durations_out[vm_name] = finished_at - since[vm_name]
                 else:
                     failed.append(vm_name)
                     if not failure_reason:
@@ -460,7 +470,8 @@ def wait_for_vms_running_concurrent(vm_names: List[str], namespace: str, logger,
 
 
 def run_iteration(iteration: int, namespace: str, storage_class: str, args, logger,
-                  phases_executed: List[str]) -> Tuple[bool, bool, int]:
+                  phases_executed: List[str],
+                  op_durations: Optional[Dict[str, List[float]]] = None) -> Tuple[bool, bool, int]:
     """
     Run a single chaos test iteration with concurrent operations.
 
@@ -471,6 +482,8 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
         args: Command line arguments
         logger: Logger instance
         phases_executed: List to track which phases actually executed (modified in place)
+        op_durations: Optional dict of operation name -> list of per-VM/per-volume
+            durations in seconds, appended to in place (feeds the p10/p50/p90 summary)
 
     Returns:
         Tuple of (success, capacity_reached, vms_created)
@@ -482,20 +495,29 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
     logger.info("=" * 100)
 
     vm_names = [f"{args.vm_name}-{iteration}-{i}" for i in range(1, args.vms + 1)]
+    if op_durations is None:
+        op_durations = {}
+
+    def record(op, value):
+        op_durations.setdefault(op, []).append(value)
 
     # Phase 1: Create VMs (concurrent)
     logger.info(f"\n{Colors.HEADER}Phase 1: Creating {args.vms} VMs (concurrency: {args.concurrency}){Colors.ENDC}")
     phase_start = time.time()
 
     created_vms = []
+    created_at = {}
+
+    def create_and_stamp(vm_name):
+        ok = create_vm_with_data_volumes(
+            vm_name, namespace, args.vm_yaml, storage_class, args.data_volume_count,
+            args.min_vol_size, args, logger, args.max_create_retries
+        )
+        created_at[vm_name] = time.time()
+        return ok
+
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-        futures = {
-            executor.submit(
-                create_vm_with_data_volumes, vm_name, namespace, args.vm_yaml,
-                storage_class, args.data_volume_count, args.min_vol_size, args, logger,
-                args.max_create_retries
-            ): vm_name for vm_name in vm_names
-        }
+        futures = {executor.submit(create_and_stamp, vm_name): vm_name for vm_name in vm_names}
         for future in as_completed(futures):
             vm_name = futures[future]
             try:
@@ -510,9 +532,13 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
 
     # Wait for VMs to be running (concurrent)
     logger.info(f"Waiting for {len(created_vms)} VMs to reach Running state (scheduling timeout: {args.scheduling_timeout}s)...")
+    create_durations = {}
     successful_vms, failed_vms, failure_reason = wait_for_vms_running_concurrent(
-        created_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency
+        created_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency,
+        since=created_at, durations_out=create_durations
     )
+    for value in create_durations.values():
+        record('create_vm_to_running', value)
 
     if failed_vms:
         if failure_reason in ('scheduling', 'capacity'):
@@ -537,10 +563,12 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
                 if not current_size:
                     return False, f"Failed to get size for PVC {pvc_name}"
                 new_size = increment_size(current_size, args.min_vol_inc_size)
+                resize_start = time.time()
                 if not resize_pvc(pvc_name, namespace, new_size, logger):
                     return False, f"Failed to resize PVC {pvc_name}"
                 if not wait_for_pvc_resize(pvc_name, namespace, new_size, logger=logger):
                     return False, f"PVC {pvc_name} resize did not complete"
+                record('resize_volume', time.time() - resize_start)
             return True, None
 
         with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
@@ -573,11 +601,13 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
             cloned = []
             for pvc_name in pvc_names:
                 clone_name = f"{pvc_name}-clone"
+                clone_start = time.time()
                 if not clone_pvc(pvc_name, clone_name, namespace, storage_class, logger):
                     return False, cloned, f"Failed to clone PVC {pvc_name}"
                 success, _ = wait_for_pvc_bound(clone_name, namespace, logger=logger)
                 if not success:
                     return False, cloned, f"Clone PVC {clone_name} did not become bound"
+                record('clone_volume', time.time() - clone_start)
                 cloned.append(clone_name)
             return True, cloned, None
 
@@ -606,8 +636,14 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
         logger.info(f"\n{Colors.HEADER}Phase 4: Restarting VMs (concurrency: {args.concurrency}){Colors.ENDC}")
         phase_start = time.time()
 
+        restarted_at = {}
+
+        def restart_and_stamp(vm):
+            restarted_at[vm] = time.time()
+            return restart_vm(vm, namespace, logger)
+
         with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-            futures = {executor.submit(restart_vm, vm, namespace, logger): vm for vm in successful_vms}
+            futures = {executor.submit(restart_and_stamp, vm): vm for vm in successful_vms}
             for future in as_completed(futures):
                 vm_name = futures[future]
                 try:
@@ -620,9 +656,13 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
 
         # Wait for VMs to be running again
         logger.info("Waiting for VMs to be running after restart...")
+        restart_durations = {}
         successful_vms, failed_vms, failure_reason = wait_for_vms_running_concurrent(
-            successful_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency
+            successful_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency,
+            since=restarted_at, durations_out=restart_durations
         )
+        for value in restart_durations.values():
+            record('restart_vm_to_running', value)
         if failed_vms:
             logger.error(f"Phase 4 FAILED: {len(failed_vms)} VMs failed to restart")
             return False, False, len(successful_vms)
@@ -641,10 +681,12 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
 
         def create_snapshot_for_vm(vm_name):
             snapshot_name = f"{vm_name}-snapshot"
+            snapshot_start = time.time()
             if not create_vm_snapshot(vm_name, snapshot_name, namespace, logger):
                 return False, None, f"Failed to create snapshot for VM {vm_name}"
             if not wait_for_snapshot_ready(snapshot_name, namespace, logger=logger):
                 return False, snapshot_name, f"Snapshot {snapshot_name} did not become ready"
+            record('snapshot_ready', time.time() - snapshot_start)
             return True, snapshot_name, None
 
         with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
@@ -731,6 +773,16 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
         else:
             logger.info(f"\n{Colors.WARNING}⚠ TEST ENDED{Colors.ENDC}")
 
+    timings = results.get('timings') or {}
+    if timings:
+        logger.info(f"\n{Colors.HEADER}Operation Timings (seconds):{Colors.ENDC}")
+        logger.info(f"  {'Operation':<24}{'Count':>6}{'Avg':>9}{'P10':>9}{'P50':>9}{'P90':>9}{'Max':>9}")
+        for op, st in timings.items():
+            if not st.get('count'):
+                continue
+            logger.info(f"  {op:<24}{st['count']:>6}{st['avg']:>9.2f}{st['p10']:>9.2f}"
+                        f"{st['p50']:>9.2f}{st['p90']:>9.2f}{st['max']:>9.2f}")
+
     # Only show phases that were ACTUALLY executed (not based on skip flags)
     if phases_executed:
         logger.info(f"\n{Colors.HEADER}Phases Executed:{Colors.ENDC}")
@@ -777,6 +829,7 @@ def main():
     capacity_reached = False
     end_reason = 'unknown'
     phases_executed = []  # Track ACTUALLY executed phases
+    op_durations = {}     # operation -> per-VM/per-volume durations, for percentiles
 
     try:
         iteration = 0
@@ -794,7 +847,7 @@ def main():
 
             # Run iteration
             success, cap_reached, vms_created = run_iteration(
-                iteration, args.namespace, storage_class, args, logger, phases_executed
+                iteration, args.namespace, storage_class, args, logger, phases_executed, op_durations
             )
 
             if cap_reached:
@@ -836,6 +889,7 @@ def main():
         'duration_str': duration_str,
         'capacity_reached': capacity_reached,
         'end_reason': end_reason,
+        'timings': {op: summarize_durations(v) for op, v in op_durations.items()},
     }
 
     # Print summary with ONLY actually executed phases
