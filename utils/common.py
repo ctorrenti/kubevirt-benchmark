@@ -915,6 +915,35 @@ def get_vm_disk_count(vm_name: str, namespace: str,
     return 0
 
 
+def count_template_disks(template_path: str) -> int:
+    """
+    Count the disks a VM template defines, without touching the cluster.
+
+    Counts spec.template.spec.volumes of every VirtualMachine document,
+    excluding cloud-init volumes (same rule as get_vm_disk_count). Template
+    placeholders such as {{VM_NAME}} are replaced with a dummy value so the
+    file parses as YAML.
+
+    Returns:
+        Disk count, or 0 if the template cannot be read or parsed.
+    """
+    try:
+        import re
+        import yaml
+        with open(template_path) as f:
+            text = re.sub(r'\{\{\s*[A-Za-z0-9_]+\s*\}\}', 'x', f.read())
+        for doc in yaml.safe_load_all(text):
+            if not isinstance(doc, dict) or doc.get('kind') != 'VirtualMachine':
+                continue
+            volumes = (doc.get('spec', {}).get('template', {}).get('spec', {})
+                       .get('volumes') or [])
+            return len([v for v in volumes
+                        if not any(k in v for k in ('cloudInitNoCloud', 'cloudInitConfigDrive'))])
+    except Exception:
+        pass
+    return 0
+
+
 def get_pvc_status(namespace: str, logger: Optional[logging.Logger] = None) -> str:
     """
     Get a one-line summary of PVC phases in a namespace.

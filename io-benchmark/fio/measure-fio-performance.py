@@ -43,7 +43,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
 from utils.common import (
     setup_logging, run_kubectl_command, create_namespace, create_namespaces_parallel,
     delete_namespace, cleanup_test_namespaces, confirm_cleanup,
-    print_cleanup_summary, get_vm_disk_count, get_vmi_ip, get_pvc_status,
+    print_cleanup_summary, get_vm_disk_count, count_template_disks, get_vmi_ip, get_pvc_status,
     ssh_exec_command,
 )
 from utils.vm_placement import (
@@ -160,7 +160,7 @@ Examples:
     parser.add_argument('--storage-driver', type=str, default='Not-Specified',
                         help='Storage driver for results folder (default: Not-Specified)')
     parser.add_argument('--disks-per-vm', type=str, default='auto',
-                        help='Disks per VM for results folder name (default: auto-detect from first VM, fallback: 1-disk)')
+                        help='Disks per VM for results folder name (default: auto-detect from the VM template, then the first VM; fallback: unknown-disk)')
     parser.add_argument('--save-results', action='store_true', help='Save results to JSON/CSV')
     parser.add_argument('--cleanup', action='store_true', help='Delete VMs after test (for run-all action)')
 
@@ -613,16 +613,22 @@ def get_output_dir(args, namespaces, logger) -> str:
 
     disks_per_vm = args.disks_per_vm
     if disks_per_vm == "auto":
-        first_ns = namespaces[0]
-        disk_count = get_vm_disk_count(args.vm_name, first_ns, logger)
+        # The VMs do not exist yet when this runs at startup, so read the
+        # template first; the live VM spec is only a fallback.
+        template_path = os.path.join(os.path.dirname(__file__), args.vm_template)
+        disk_count = count_template_disks(template_path)
+        source = f"template {args.vm_template}"
+        if disk_count <= 0:
+            first_ns = namespaces[0]
+            disk_count = get_vm_disk_count(args.vm_name, first_ns, logger)
+            source = f"{first_ns}/{args.vm_name} spec"
         if disk_count > 0:
             disks_per_vm = f"{disk_count}-disk"
-            if logger:
-                logger.info(f"Auto-detected {disk_count} disks from {first_ns}/{args.vm_name} spec")
+            print(f"Auto-detected {disk_count} disks from {source}")
         else:
-            disks_per_vm = "1-disk"
-            if logger:
-                logger.warning(f"Could not detect disks from {first_ns}/{args.vm_name}, using default: 1-disk")
+            disks_per_vm = "unknown-disk"
+            print("WARNING: could not detect disks per VM from template or cluster; "
+                  "results folder will be named 'unknown-disk' (use --disks-per-vm to set it)")
 
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     num_vms = len(namespaces)
