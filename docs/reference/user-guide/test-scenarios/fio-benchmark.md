@@ -167,6 +167,8 @@ virtbench fio --action cleanup -s 1 -e 10
 | `--fio-iodepth` | `64` | I/O queue depth |
 | `--fio-numjobs` | `4` | Number of parallel FIO jobs per VM |
 | `--fio-size` | `10G` | Test file size per job |
+| `--sync-start` / `--no-sync-start` | on | `run-all`: hold FIO in every VM until all are ready, then start them together. Needs a template with the `/tmp/fio_start` gate (the bundled templates have it); otherwise a warning is printed and VMs start on boot |
+| `--sync-start-timeout` | `1800` | Seconds to wait for all VMs to be running and ready. VMs not ready in time are excluded and reported as failed |
 
 ### Result Collection
 

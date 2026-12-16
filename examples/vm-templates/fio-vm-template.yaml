@@ -10,6 +10,7 @@
 #   {{FIO_IODEPTH}}        - I/O depth
 #   {{FIO_NUMJOBS}}        - Number of parallel jobs
 #   {{FIO_SIZE}}           - Test file size
+#   {{FIO_START_TIMEOUT}}  - Seconds to wait for the /tmp/fio_start signal (0 = start immediately)
 #
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
@@ -133,6 +134,12 @@ spec:
                   size={{FIO_SIZE}}
                   [test]
                   FIOJOB
+                  # Synchronized start: report ready, then wait for the harness to create
+                  # /tmp/fio_start so every VM starts FIO together. {{FIO_START_TIMEOUT}}=0
+                  # disables the wait; if the signal never arrives FIO starts anyway after it.
+                  touch /tmp/fio_ready
+                  gate_t0=$(date +%s)
+                  while [ ! -e /tmp/fio_start ] && [ $(( $(date +%s) - gate_t0 )) -lt {{FIO_START_TIMEOUT}} ]; do sleep 0.1; done
                   # Run FIO
                   if fio /tmp/fio.job --output-format=json --output=/tmp/fio_results.json; then
                     fio_exit_code=0

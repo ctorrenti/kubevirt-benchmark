@@ -44,7 +44,7 @@ from utils.common import (
     setup_logging, run_kubectl_command, create_namespace, create_namespaces_parallel,
     delete_namespace, cleanup_test_namespaces, confirm_cleanup,
     print_cleanup_summary, get_vm_disk_count, count_template_disks, get_vmi_ip, get_pvc_status,
-    ssh_exec_command,
+    ssh_exec_command, ssh_exec_parallel,
 )
 from utils.vm_placement import (
     DEFAULT_EXCLUDE_LABEL, get_vm_template_info, get_eligible_nodes, plan_balanced_placement,
@@ -53,6 +53,7 @@ from utils.vm_placement import (
 )
 
 # Defaults
+DEFAULT_SYNC_START_TIMEOUT = 1800
 DEFAULT_VM_NAME = 'fio-vm'
 DEFAULT_VM_TEMPLATE = '../../examples/vm-templates/fio-vm-template.yaml'
 DEFAULT_NAMESPACE_PREFIX = 'fio-benchmark'
@@ -155,6 +156,15 @@ Examples:
     parser.add_argument('--fio-numjobs', type=int, default=DEFAULT_FIO_NUMJOBS)
     parser.add_argument('--fio-size', type=str, default=DEFAULT_FIO_SIZE, help='Test file size')
 
+    # Synchronized start
+    parser.add_argument('--sync-start', action=argparse.BooleanOptionalAction, default=True,
+                        help='run-all: hold FIO in every VM until all are ready, then start them '
+                             'together (needs a template with the /tmp/fio_start gate; default: on)')
+    parser.add_argument('--sync-start-timeout', type=positive_int, default=DEFAULT_SYNC_START_TIMEOUT,
+                        help='Seconds to wait for all VMs to be running and ready before releasing '
+                             f'FIO (default: {DEFAULT_SYNC_START_TIMEOUT}). VMs not ready by then are '
+                             'reported as failed.')
+
     # Output
     parser.add_argument('--results-dir', type=str, default='results', help='Base results directory')
     parser.add_argument('--storage-driver', type=str, default='Not-Specified',
@@ -216,6 +226,7 @@ def prepare_vm_yaml(template_path: str, vm_name: str, storage_class: str,
         '{{FIO_IODEPTH}}': str(fio_config['iodepth']),
         '{{FIO_NUMJOBS}}': str(fio_config['numjobs']),
         '{{FIO_SIZE}}': fio_config['size'],
+        '{{FIO_START_TIMEOUT}}': str(fio_config.get('start_timeout', 0)),
     }
 
     for placeholder, value in replacements.items():
@@ -333,6 +344,104 @@ def wait_for_fio_complete(namespace: str, vm_name: str, ssh_config: Dict,
 
     logger.warning(f"[{namespace}] FIO did not complete within timeout")
     return False
+
+
+def template_supports_sync(template_path: str) -> bool:
+    """True if the VM template contains the /tmp/fio_start synchronized-start gate."""
+    try:
+        with open(template_path) as f:
+            return 'fio_start' in f.read()
+    except OSError:
+        return False
+
+
+def wait_for_vm_ready(namespace: str, vm_name: str, ssh_config: Dict,
+                      timeout: int, logger) -> Optional[str]:
+    """
+    Wait until the VM is running, has an IP and has created /tmp/fio_ready
+    (disks mounted, FIO job file written, guest holding at the start gate).
+
+    Returns the VM IP, or None if it was not ready within `timeout` seconds.
+    Unlike wait_for_fio_complete, transient DataVolume errors are tolerated
+    until the deadline: a VM that recovers should still join the common start.
+    """
+    start = time.time()
+    last_state = None
+    vm_ip = None
+    while time.time() - start < timeout:
+        vm_status, vmi_phase = get_vm_and_vmi_status(namespace, vm_name)
+        if vmi_phase == "Failed":
+            logger.error(f"[{namespace}] VMI failed before FIO was ready. VM={vm_status}")
+            return None
+        state = (vm_status, vmi_phase)
+        if vmi_phase != "Running":
+            if state != last_state:
+                logger.info(f"[{namespace}] waiting for VM: VM={vm_status}, VMI={vmi_phase}")
+                last_state = state
+            time.sleep(5)
+            continue
+        if not vm_ip:
+            vm_ip = get_vmi_ip(vm_name, namespace, logger)
+            if not vm_ip:
+                time.sleep(5)
+                continue
+            logger.info(f"[{namespace}] VM running with IP {vm_ip}, waiting for it to be ready...")
+        output = run_ssh_command(
+            vm_ip, 'test -e /tmp/fio_ready && echo ready',
+            ssh_config['pod'], ssh_config['pod_ns'],
+            ssh_config['user'], ssh_config['password'],
+            timeout=max(1, min(60, timeout - (time.time() - start)))
+        )
+        if output and 'ready' in output:
+            return vm_ip
+        time.sleep(5)
+    pvc_status = get_pvc_status(namespace, logger)
+    vm_status, vmi_phase = get_vm_and_vmi_status(namespace, vm_name)
+    logger.error(f"[{namespace}] VM not ready within {timeout}s. VM={vm_status}, VMI={vmi_phase}, PVCs={pvc_status}")
+    return None
+
+
+def release_fio_start(ready: Dict[str, str], ssh_config: Dict, logger,
+                      retries: int = 2) -> Tuple[List[str], float]:
+    """
+    Create /tmp/fio_start on every ready VM at once (see ssh_exec_parallel).
+    `ready` maps namespace -> VM IP. Failed VMs are retried together.
+
+    Returns (namespaces that could not be released, seconds the release took).
+    """
+    t0 = time.time()
+    pending = dict(ready)
+    for attempt in range(retries + 1):
+        if not pending:
+            break
+        outcome = ssh_exec_parallel(
+            list(pending.values()), 'touch /tmp/fio_start',
+            ssh_config['pod'], ssh_config['pod_ns'],
+            ssh_config['user'], ssh_config['password'],
+            logger=logger, timeout=120
+        )
+        pending = {ns: ip for ns, ip in pending.items() if not outcome.get(ip)}
+        if pending:
+            logger.warning(f"Start signal failed on {len(pending)} VM(s)"
+                           f"{', retrying' if attempt < retries else ''}")
+    return list(pending), time.time() - t0
+
+
+def fio_start_ms(raw_data: Dict) -> Optional[float]:
+    """Epoch ms at which FIO started in the guest (earliest job_start), if reported."""
+    starts = [j.get('job_start') for j in raw_data.get('jobs', [])
+              if isinstance(j, dict) and isinstance(j.get('job_start'), (int, float))
+              and j.get('job_start') > 0]
+    return min(starts) if starts else None
+
+
+def start_spread(results: List[Dict]) -> Optional[Dict]:
+    """Spread of guest-reported FIO start times across successful VMs, in seconds."""
+    starts = [r['fio_start_ms'] for r in results if r.get('success') and r.get('fio_start_ms')]
+    if len(starts) < 2:
+        return None
+    first, last = min(starts), max(starts)
+    return {"vms": len(starts), "spread_sec": round((last - first) / 1000, 2)}
 
 
 def extract_json_object(text: str) -> Optional[str]:
@@ -499,6 +608,7 @@ def parse_fio_results(namespace: str, raw_data: Dict,
         "write_lat_ms": round(wl / 1e6, 3),
         "exit_code": exit_code,
         "fio_errors": [],
+        "fio_start_ms": fio_start_ms(raw_data),
         "success": True,
     }
 
@@ -603,6 +713,13 @@ def print_results_table(summary: Dict):
     for m in summary['metrics']:
         metric_name = m['metric'].replace('_', ' ').title()
         print(f"{metric_name:<20} {m['avg']:>12,.2f} {m['max']:>12,.2f} {m['min']:>12,.2f}")
+    sync = summary.get('sync_start')
+    if sync:
+        line = (f"Synchronized start: {sync['ready']} ready, {sync['not_ready']} excluded, "
+                f"signal sent in {sync.get('release_seconds', 0):.2f}s")
+        if 'spread_sec' in sync:
+            line += f", FIO start spread {sync['spread_sec']:.2f}s across {sync['vms']} VMs"
+        print(line)
     print("=" * 60 + "\n")
 
 
@@ -1083,6 +1200,17 @@ def action_run_all(args, namespaces, fio_config, ssh_config, logger):
 
     # Step 1: Prepare (render, plan, check) before creating anything, then create namespaces
     print("[1/4] Preparing deployment and creating namespaces...")
+    sync = False
+    sync_timeout = getattr(args, 'sync_start_timeout', DEFAULT_SYNC_START_TIMEOUT)
+    if getattr(args, 'sync_start', False):
+        template_path = os.path.join(os.path.dirname(__file__), args.vm_template)
+        if template_supports_sync(template_path):
+            sync = True
+            # Guests wait longer than the harness does, so they never self-start before it gives up
+            fio_config = dict(fio_config, start_timeout=sync_timeout + 300)
+        else:
+            print("WARNING: --sync-start is on but the VM template has no /tmp/fio_start gate; "
+                  "VMs will start FIO as soon as they boot (not synchronized).")
     try:
         manifests, plan = prepare_deployment(args, namespaces, fio_config, ssh_config['password'], logger)
     except DeploymentError as e:
@@ -1099,15 +1227,50 @@ def action_run_all(args, namespaces, fio_config, ssh_config, logger):
         check_placement(args, namespaces, plan, logger, failed_to_apply=failed)
 
     # Step 3: Wait for VMs and FIO to complete
-    print(f"[3/4] Waiting for VMs to boot and FIO to complete (polling every 30s)...")
     fio_timeout = args.fio_timeout if args.fio_timeout is not None else fio_config['runtime'] + 600
 
     completed = []
-    with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+    sync_info = None
+    to_wait = list(namespaces)
+    if sync:
+        print(f"[3/4] Waiting for all VMs to be ready (up to {sync_timeout}s), then starting FIO together...")
+        apply_failed = set(failed)
+        to_wait = [ns for ns in namespaces if ns not in apply_failed]
+        completed.extend((ns, False) for ns in namespaces if ns in apply_failed)
+        ready = {}
+        with ThreadPoolExecutor(max_workers=max(1, len(to_wait))) as executor:
+            futures = {
+                executor.submit(wait_for_vm_ready, ns, args.vm_name, ssh_config, sync_timeout, logger): ns
+                for ns in to_wait
+            }
+            for future in as_completed(futures):
+                ns = futures[future]
+                vm_ip = future.result()
+                if vm_ip:
+                    ready[ns] = vm_ip
+                else:
+                    print(f"  ✗ {ns} not ready, excluded from this run")
+                    completed.append((ns, False))
+        to_wait = [ns for ns in to_wait if ns in ready]
+        sync_info = {"enabled": True, "ready": len(ready), "not_ready": len(namespaces) - len(ready)}
+        if ready:
+            print(f"{len(ready)} VMs ready; releasing the FIO start signal...")
+            unreleased, release_sec = release_fio_start(ready, ssh_config, logger)
+            sync_info["release_seconds"] = round(release_sec, 2)
+            print(f"Start signal sent to {len(ready) - len(unreleased)}/{len(ready)} VMs in {release_sec:.2f}s")
+            for ns in unreleased:
+                print(f"  ✗ {ns} did not receive the start signal")
+                completed.append((ns, False))
+            to_wait = [ns for ns in to_wait if ns not in set(unreleased)]
+        print("Waiting for FIO to complete (polling every 30s)...")
+    else:
+        print("[3/4] Waiting for VMs to boot and FIO to complete (polling every 30s)...")
+
+    with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as executor:
         futures = {
             executor.submit(
                 wait_for_fio_complete, ns, args.vm_name, ssh_config, fio_timeout, logger
-            ): ns for ns in namespaces
+            ): ns for ns in to_wait
         }
         for future in as_completed(futures):
             ns = futures[future]
@@ -1154,6 +1317,9 @@ def action_run_all(args, namespaces, fio_config, ssh_config, logger):
     summary['vm_cpus'] = placement.get('vm_cpus') if placement else None
     summary['vm_cpu_request'] = placement.get('vm_cpu_request') if placement else None
     attach_placement(summary, all_results, placement)
+    if sync_info is not None:
+        sync_info.update(start_spread(all_results) or {})
+        summary['sync_start'] = sync_info
 
     if args.save_results:
         save_results_to_files(output_dir, summary, all_results, logger)

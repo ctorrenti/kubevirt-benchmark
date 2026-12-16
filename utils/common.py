@@ -15,7 +15,7 @@ import sys
 import time
 from datetime import datetime
 import os
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Dict
 import csv
 
 # Minimum required Python version
@@ -1006,6 +1006,48 @@ def ssh_exec_command(ip: str, command: str, ssh_pod: str, ssh_pod_ns: str,
         timeout=timeout,
         logger=logger
     )
+
+
+def ssh_exec_parallel(ips: List[str], command: str, ssh_pod: str, ssh_pod_ns: str,
+                      vm_user: str, vm_password: str,
+                      logger: Optional[logging.Logger] = None,
+                      timeout: int = 60) -> Dict[str, bool]:
+    """
+    Run one command on many VMs at (almost) the same moment.
+
+    A single `kubectl exec` runs a shell loop inside the helper pod that starts
+    every SSH session in the background and waits for all of them, so the
+    commands land together instead of being queued behind per-VM kubectl execs.
+    Needs only sh, sshpass and ssh in the pod, the same as ssh_exec_command.
+
+    Returns:
+        {ip: True/False} - whether the command exited 0 on that VM.
+    """
+    if not ips:
+        return {}
+    ssh_cmd = (
+        f"sshpass -p '{vm_password}' ssh -o StrictHostKeyChecking=no "
+        f"-o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "
+        f"-o PreferredAuthentications=password -o PubkeyAuthentication=no "
+        f"{vm_user}@\"$ip\" '{command}'"
+    )
+    script = (
+        f"for ip in {' '.join(ips)}; do "
+        f"( {ssh_cmd} >/dev/null 2>&1 && echo \"$ip ok\" || echo \"$ip fail\" ) & "
+        f"done; wait"
+    )
+    returncode, stdout, stderr = run_kubectl_command(
+        ['exec', '-n', ssh_pod_ns, ssh_pod, '--', 'sh', '-c', script],
+        check=False, timeout=timeout, logger=logger
+    )
+    outcome = {ip: False for ip in ips}
+    for line in (stdout or '').splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in outcome:
+            outcome[parts[0]] = parts[1] == 'ok'
+    if logger and returncode != 0:
+        logger.warning(f"Parallel SSH exec returned {returncode}: {(stderr or '').strip()}")
+    return outcome
 
 
 def ping_vm(ip: str, ssh_pod: str, ssh_pod_ns: str, logger: Optional[logging.Logger] = None) -> bool:

@@ -205,5 +205,65 @@ class CompletionTests(unittest.TestCase):
             fio.parse_args()
 
 
+class SynchronizedStartTests(unittest.TestCase):
+    ssh = {"pod": "ssh", "pod_ns": "default", "user": "u", "password": "p"}
+    config = {"runtime": 10, "bs": "4k", "rw": "randwrite", "iodepth": 1, "numjobs": 1, "size": "1G"}
+
+    def test_bundled_templates_have_gate_and_render(self):
+        root = pathlib.Path(__file__).resolve().parents[2] / "examples" / "vm-templates"
+        for name in ("fio-vm-template.yaml", "fio-vm-template-containerdisk.yaml"):
+            path = str(root / name)
+            self.assertTrue(fio.template_supports_sync(path), name)
+            rendered = fio.prepare_vm_yaml(path, "vm", "sc", dict(self.config, start_timeout=77), "pw", mock.Mock())
+            self.assertNotIn("{{", rendered)
+            self.assertIn("-lt 77 ]", rendered)
+            default = fio.prepare_vm_yaml(path, "vm", "sc", self.config, "pw", mock.Mock())
+            self.assertIn("-lt 0 ]", default)
+
+    def test_old_template_without_gate_is_not_synchronized(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+            f.write("kind: VirtualMachine\n")
+            f.flush()
+            self.assertFalse(fio.template_supports_sync(f.name))
+        self.assertFalse(fio.template_supports_sync("/nonexistent.yaml"))
+
+    def test_release_retries_only_failed_vms(self):
+        calls = []
+
+        def fake(ips, *a, **k):
+            calls.append(list(ips))
+            return {ip: not (ip == "2" and len(calls) == 1) for ip in ips}
+
+        with mock.patch.object(fio, "ssh_exec_parallel", side_effect=fake):
+            unreleased, _ = fio.release_fio_start({"a": "1", "b": "2"}, self.ssh, mock.Mock())
+        self.assertEqual(unreleased, [])
+        self.assertEqual(calls, [["1", "2"], ["2"]])
+
+    def test_release_reports_vms_that_never_got_the_signal(self):
+        with mock.patch.object(fio, "ssh_exec_parallel", return_value={"1": True, "2": False}):
+            unreleased, _ = fio.release_fio_start({"a": "1", "b": "2"}, self.ssh, mock.Mock())
+        self.assertEqual(unreleased, ["b"])
+
+    def test_start_spread(self):
+        results = [
+            {"success": True, "fio_start_ms": 1_000_000},
+            {"success": True, "fio_start_ms": 1_002_500},
+            {"success": False, "fio_start_ms": 5_000_000},
+            {"success": True, "fio_start_ms": None},
+        ]
+        self.assertEqual(fio.start_spread(results), {"vms": 2, "spread_sec": 2.5})
+        self.assertIsNone(fio.start_spread(results[:1]))
+        self.assertEqual(fio.fio_start_ms({"jobs": [{"job_start": 9}, {"job_start": 7}]}), 7)
+        self.assertIsNone(fio.fio_start_ms({"jobs": [{}]}))
+
+    def test_not_ready_vm_returns_none(self):
+        with mock.patch.object(fio, "get_vm_and_vmi_status", return_value=("Error", "Failed")):
+            self.assertIsNone(fio.wait_for_vm_ready("ns", "vm", self.ssh, 30, mock.Mock()))
+        with mock.patch.object(fio, "get_vm_and_vmi_status", return_value=("Running", "Running")), \
+                mock.patch.object(fio, "get_vmi_ip", return_value="10.0.0.9"), \
+                mock.patch.object(fio, "run_ssh_command", return_value="ready\n"):
+            self.assertEqual(fio.wait_for_vm_ready("ns", "vm", self.ssh, 30, mock.Mock()), "10.0.0.9")
+
+
 if __name__ == "__main__":
     unittest.main()
