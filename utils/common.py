@@ -9,6 +9,7 @@ kubectl command execution, and common helper functions.
 import json
 import logging
 import math
+import re
 import shlex
 import subprocess
 import sys
@@ -2519,6 +2520,30 @@ def restart_vm(vm_name: str, namespace: str, logger: Optional[logging.Logger] = 
         return False
 
 
+_SIZE_UNITS = {
+    '': 1,
+    'Ki': 1024, 'Mi': 1024 ** 2, 'Gi': 1024 ** 3, 'Ti': 1024 ** 4, 'Pi': 1024 ** 5,
+    'k': 1000, 'K': 1000, 'M': 1000 ** 2, 'G': 1000 ** 3, 'T': 1000 ** 4, 'P': 1000 ** 5,
+}
+
+
+def parse_size_to_bytes(size: str) -> int:
+    """Parse a Kubernetes storage quantity (e.g. 6Gi, 512Mi, 100G, 1Ti) to bytes."""
+    m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*', str(size))
+    if not m or m.group(2) not in _SIZE_UNITS:
+        raise ValueError(f"Unsupported size format: {size!r} (use e.g. 30Gi, 512Mi, 1Ti)")
+    return int(float(m.group(1)) * _SIZE_UNITS[m.group(2)])
+
+
+def format_size_bytes(size_bytes: int) -> str:
+    """Format bytes as a Kubernetes quantity, using the largest binary unit that divides evenly."""
+    for unit in ('Ti', 'Gi', 'Mi', 'Ki'):
+        factor = _SIZE_UNITS[unit]
+        if size_bytes >= factor and size_bytes % factor == 0:
+            return f"{size_bytes // factor}{unit}"
+    return str(size_bytes)
+
+
 def resize_pvc(pvc_name: str, namespace: str, new_size: str,
                logger: Optional[logging.Logger] = None) -> bool:
     """
@@ -2601,8 +2626,12 @@ def wait_for_pvc_resize(pvc_name: str, namespace: str, expected_size: str,
                 status = pvc_data.get('status', {})
                 capacity = status.get('capacity', {}).get('storage', '')
 
-                # Check if resize is complete
-                if capacity == expected_size:
+                # Check if resize is complete (compare as quantities: backends may round up)
+                try:
+                    done = parse_size_to_bytes(capacity) >= parse_size_to_bytes(expected_size)
+                except ValueError:
+                    done = capacity == expected_size
+                if done:
                     if logger:
                         logger.info(f"[{namespace}] PVC {pvc_name} resized to {capacity}")
                     return True

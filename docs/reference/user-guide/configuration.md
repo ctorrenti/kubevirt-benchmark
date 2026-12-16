@@ -136,8 +136,8 @@ Configuration options for chaos benchmark testing.
 | `--max-iterations` | `0` (unlimited) | Maximum number of iterations |
 | `--vms` | `5` | Number of VMs per iteration |
 | `--data-volume-count` | `1` | Number of data volumes per VM |
-| `--min-vol-size` | `30Gi` | Initial volume size (must include unit, e.g., `30Gi`) |
-| `--min-vol-inc-size` | `10Gi` | Volume size increment for resize (must include unit, e.g., `10Gi`) |
+| `--min-vol-size` | *(from template)* | Override the size of **all** volumes (must include unit, e.g., `30Gi`). If omitted, the sizes in the VM template are used; extra `--data-volume-count` volumes get the root volume's size, and a `{{STORAGE_SIZE}}` placeholder falls back to `30Gi` |
+| `--min-vol-inc-size` | `10Gi` | Amount each volume grows by in the resize phase, added to its current size (must include unit, e.g., `10Gi`, `512Mi`) |
 
 ### VM Template Configuration
 

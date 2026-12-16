@@ -33,7 +33,8 @@ from utils.common import (
     setup_logging, run_kubectl_command, create_namespace, namespace_exists,
     get_vm_status, restart_vm, resize_pvc, wait_for_pvc_resize,
     create_vm_snapshot, wait_for_snapshot_ready, delete_vm_snapshot,
-    get_pvc_size, get_vm_volume_names, Colors, save_capacity_results
+    get_pvc_size, get_vm_volume_names, Colors, save_capacity_results,
+    parse_size_to_bytes, format_size_bytes
 )
 
 # Default configuration
@@ -42,7 +43,7 @@ DEFAULT_VM_YAML = '../examples/vm-templates/vm-template.yaml'
 DEFAULT_VM_NAME = 'rhel-9-vm'
 DEFAULT_VMS_PER_ITERATION = 5
 DEFAULT_DATA_VOLUME_COUNT = 1  # Reduced from 9 to 1
-DEFAULT_MIN_VOL_SIZE = '30Gi'
+DEFAULT_MIN_VOL_SIZE = '30Gi'  # only used when the template has a {{STORAGE_SIZE}} placeholder and no --min-vol-size
 DEFAULT_MIN_VOL_INC_SIZE = '10Gi'
 DEFAULT_CONCURRENCY = 2
 
@@ -86,10 +87,12 @@ Examples:
                         help=f'Number of VMs per iteration (default: {DEFAULT_VMS_PER_ITERATION})')
     parser.add_argument('--data-volume-count', type=int, default=DEFAULT_DATA_VOLUME_COUNT,
                         help=f'Number of data volumes per VM (default: {DEFAULT_DATA_VOLUME_COUNT})')
-    parser.add_argument('--min-vol-size', type=str, default=DEFAULT_MIN_VOL_SIZE,
-                        help=f'Minimum volume size, e.g., 30Gi, 100Mi (default: {DEFAULT_MIN_VOL_SIZE})')
+    parser.add_argument('--min-vol-size', type=str, default=None,
+                        help='Override the size of ALL volumes, e.g., 30Gi, 100Mi. If omitted, the sizes '
+                             'defined in the VM template are used (added data volumes get the root '
+                             f'volume size; a {{{{STORAGE_SIZE}}}} placeholder falls back to {DEFAULT_MIN_VOL_SIZE})')
     parser.add_argument('--min-vol-inc-size', type=str, default=DEFAULT_MIN_VOL_INC_SIZE,
-                        help=f'Volume size increment for resize, e.g., 10Gi, 50Mi (default: {DEFAULT_MIN_VOL_INC_SIZE})')
+                        help=f'Amount each volume grows by in the resize phase, e.g., 10Gi, 50Mi (default: {DEFAULT_MIN_VOL_INC_SIZE})')
 
     # VM template configuration
     parser.add_argument('--vm-yaml', type=str, default=DEFAULT_VM_YAML,
@@ -150,25 +153,23 @@ Examples:
     if not args.cleanup_only and not args.storage_class:
         parser.error('--storage-class is required (unless using --cleanup-only)')
 
+    for opt in ('min_vol_size', 'min_vol_inc_size'):
+        value = getattr(args, opt)
+        if value is not None:
+            try:
+                if value.strip().isdigit():
+                    raise ValueError(f"{value!r} needs a unit, e.g. {value}Gi")
+                if parse_size_to_bytes(value) <= 0:
+                    raise ValueError(f"{value!r} must be greater than zero")
+            except ValueError as e:
+                parser.error(f"--{opt.replace('_', '-')}: {e}")
+
     return args
 
 
-def parse_size_to_gi(size_str: str) -> int:
-    """Parse size string to GiB integer."""
-    size_str = size_str.strip().upper()
-    if size_str.endswith('GI'):
-        return int(size_str[:-2])
-    elif size_str.endswith('G'):
-        return int(size_str[:-1])
-    else:
-        raise ValueError(f"Unsupported size format: {size_str}")
-
-
 def increment_size(current_size: str, increment: str) -> str:
-    """Increment size by specified amount."""
-    current_gi = parse_size_to_gi(current_size)
-    increment_gi = parse_size_to_gi(increment)
-    return f"{current_gi + increment_gi}Gi"
+    """Return current_size grown by increment, as a Kubernetes quantity."""
+    return format_size_bytes(parse_size_to_bytes(current_size) + parse_size_to_bytes(increment))
 
 
 def get_storage_classes(storage_class_arg: str) -> List[str]:
@@ -261,9 +262,15 @@ def wait_for_pvc_bound(pvc_name: str, namespace: str, timeout: int = 600,
 
 def create_vm_with_data_volumes(vm_name: str, namespace: str, vm_yaml: str,
                                  storage_class: str, data_volume_count: int,
-                                 volume_size: str, args, logger,
+                                 volume_size: Optional[str], args, logger,
                                  max_retries: int = 5) -> bool:
-    """Create a VM with multiple data volumes."""
+    """
+    Create a VM with multiple data volumes.
+
+    volume_size=None honors the sizes defined in the template; a value overrides
+    every volume. Added data volumes take volume_size, or else the size of the
+    template's root volume.
+    """
     for attempt in range(max_retries):
         try:
             import subprocess
@@ -278,7 +285,7 @@ def create_vm_with_data_volumes(vm_name: str, namespace: str, vm_yaml: str,
             template_text = template_text.replace('{{STORAGE_CLASS_NAME}}', storage_class)
             template_text = template_text.replace('{{DATASOURCE_NAME}}', args.datasource_name)
             template_text = template_text.replace('{{DATASOURCE_NAMESPACE}}', args.datasource_namespace)
-            template_text = template_text.replace('{{STORAGE_SIZE}}', volume_size)
+            template_text = template_text.replace('{{STORAGE_SIZE}}', volume_size or DEFAULT_MIN_VOL_SIZE)
             template_text = template_text.replace('{{VM_MEMORY}}', args.vm_memory)
             template_text = template_text.replace('{{VM_CPU_CORES}}', str(args.vm_cpu_cores))
 
@@ -304,14 +311,19 @@ def create_vm_with_data_volumes(vm_name: str, namespace: str, vm_yaml: str,
             volumes = template_spec.get('volumes', [])
             disks = domain.get('devices', {}).get('disks', [])
 
-            # Update root volume storage class
+            # Update storage class on template volumes; change their size only if overridden
+            root_size = None
             for vol in volumes:
                 if 'dataVolume' in vol:
                     dv_template = spec.get('dataVolumeTemplates', [])
                     for dvt in dv_template:
                         if dvt['metadata']['name'] == vol['dataVolume']['name']:
                             dvt['spec']['storage']['storageClassName'] = storage_class
-                            dvt['spec']['storage']['resources']['requests']['storage'] = volume_size
+                            if volume_size:
+                                dvt['spec']['storage']['resources']['requests']['storage'] = volume_size
+                            if root_size is None:
+                                root_size = dvt['spec']['storage']['resources']['requests']['storage']
+            data_volume_size = volume_size or root_size or DEFAULT_MIN_VOL_SIZE
 
             # Add data volumes
             dv_templates = spec.get('dataVolumeTemplates', [])
@@ -323,7 +335,7 @@ def create_vm_with_data_volumes(vm_name: str, namespace: str, vm_yaml: str,
                         "storage": {
                             "storageClassName": storage_class,
                             "accessModes": ["ReadWriteOnce"],
-                            "resources": {"requests": {"storage": volume_size}}
+                            "resources": {"requests": {"storage": data_volume_size}}
                         },
                         "source": {"blank": {}}
                     }
@@ -746,6 +758,11 @@ def main():
     storage_classes = get_storage_classes(args.storage_class)
     logger.info(f"Starting Chaos Benchmark with storage classes: {storage_classes}")
     logger.info(f"Concurrency: {args.concurrency}")
+    if args.min_vol_size:
+        logger.info(f"Volume size: {args.min_vol_size} for all volumes (--min-vol-size override)")
+    else:
+        logger.info(f"Volume size: as defined in {args.vm_yaml}")
+    logger.info(f"Resize increment: {args.min_vol_inc_size}")
 
     # Create namespace
     if not namespace_exists(args.namespace, logger):
@@ -809,7 +826,7 @@ def main():
         'storage_classes': ', '.join(storage_classes),
         'vms_per_iteration': args.vms,
         'data_volumes_per_vm': args.data_volume_count,
-        'volume_size': args.min_vol_size,
+        'volume_size': args.min_vol_size or 'per VM template',
         'vm_memory': args.vm_memory,
         'vm_cpu_cores': args.vm_cpu_cores,
         'concurrency': args.concurrency,

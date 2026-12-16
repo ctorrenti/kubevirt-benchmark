@@ -50,6 +50,8 @@ virtbench chaos-benchmark \
   --save-results
 ```
 
+> **Volume sizes**: without `--min-vol-size`, the sizes defined in the VM template are used and the resize phase grows each volume by `--min-vol-inc-size` from its current size. Passing `--min-vol-size` forces every volume to that size. Extra volumes added by `--data-volume-count` take the root volume's size unless `--min-vol-size` is given.
+
 > **Note**: Volume sizes must include units (e.g., `40Gi`, `100Mi`). Using just `40` without a unit will fail.
 
 ## Skip Specific Phases
