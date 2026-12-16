@@ -39,6 +39,10 @@ console = Console()
               help='Timeout for created VMs to reach Running, incl. image import (seconds)')
 @click.option('--test-unplug', is_flag=True, help='Also test disk removal')
 @click.option('--skip-validation', is_flag=True, help='Skip in-VM validation')
+@click.option('--validation-retries', default=3, type=click.IntRange(min=1), show_default=True,
+              help='Attempts to see the new disks inside the VM before failing')
+@click.option('--validation-interval', default=10, type=click.IntRange(min=0), show_default=True,
+              help='Seconds to wait between validation attempts')
 @click.option('--results-dir', default='results', help='Base directory for results')
 @click.option('--save-results', is_flag=True, help='Save results to JSON/CSV files')
 @click.option('--px-version', default='px-unknown', help='Storage driver/version label for results folder')
@@ -123,6 +127,8 @@ def disk_ops(ctx, **kwargs):
         'concurrency': kwargs['concurrency'],
         'attach-timeout': kwargs['attach_timeout'],
         'vm-timeout': kwargs['vm_timeout'],
+        'validation-retries': kwargs['validation_retries'],
+        'validation-interval': kwargs['validation_interval'],
         'results-dir': kwargs['results_dir'],
         'px-version': kwargs['px_version'],
         'disk-type': kwargs['disk_type'],

@@ -93,6 +93,8 @@ password-based (`--vm-user` / `--vm-password`).
 | `--concurrency` | `10` | Max concurrent operations |
 | `--attach-timeout` | `300` | Disk attach timeout (seconds) |
 | `--skip-validation` | `false` | Skip in-VM validation |
+| `--validation-retries` | `3` | Attempts to see the new disks inside the VM before failing |
+| `--validation-interval` | `10` | Seconds to wait between validation attempts |
 
 ### Output Settings
 

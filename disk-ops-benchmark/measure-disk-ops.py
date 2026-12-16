@@ -35,6 +35,8 @@ DEFAULT_CONCURRENCY = 10
 DEFAULT_SSH_TIMEOUT = 120
 DEFAULT_ATTACH_TIMEOUT = 300
 DEFAULT_VM_TIMEOUT = 600
+DEFAULT_VALIDATION_RETRIES = 3
+DEFAULT_VALIDATION_INTERVAL = 10
 DEFAULT_VM_USER = 'cloud-user'
 DEFAULT_VM_PASSWORD = 'changeme'
 DEFAULT_SSH_POD = 'ssh-test-pod'
@@ -92,6 +94,12 @@ Examples:
     parser.add_argument('--vm-timeout', type=int, default=DEFAULT_VM_TIMEOUT,
                         help='Timeout for created VMs to reach Running, incl. image import (default: 600s)')
     parser.add_argument('--skip-validation', action='store_true', help='Skip in-VM validation')
+    parser.add_argument('--validation-retries', type=int, default=DEFAULT_VALIDATION_RETRIES,
+                        help='Attempts to see the new disks inside the VM before failing '
+                             f'(default: {DEFAULT_VALIDATION_RETRIES})')
+    parser.add_argument('--validation-interval', type=int, default=DEFAULT_VALIDATION_INTERVAL,
+                        help='Seconds to wait between validation attempts '
+                             f'(default: {DEFAULT_VALIDATION_INTERVAL}s)')
 
     # Output settings
     parser.add_argument('--results-dir', type=str, default='results')
@@ -107,7 +115,12 @@ Examples:
     parser.add_argument('--log-file', type=str, default=None,
                         help='Log file path (logs also go to the console)')
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.validation_retries < 1:
+        parser.error('--validation-retries must be at least 1')
+    if args.validation_interval < 0:
+        parser.error('--validation-interval must not be negative')
+    return args
 
 
 def setup_logging(level: str, log_file: Optional[str] = None) -> logging.Logger:
@@ -493,10 +506,39 @@ def start_vm(namespace: str, vm_name: str, timeout: int = 300) -> Tuple[bool, fl
     return False, time.time() - start
 
 
+def validate_with_retries(namespace: str, vm_ip: str, expected: int, ssh_config: Dict,
+                          baseline_disks: Optional[set], retries: int, interval: int,
+                          logger) -> Tuple[bool, int, float]:
+    """
+    Check the new disks are visible in the VM, retrying to let them appear.
+
+    Makes up to `retries` attempts (at least 1), sleeping `interval` seconds between
+    them. Returns (success, disks_found_on_last_attempt, total_validation_seconds).
+    """
+    retries = max(1, retries)
+    interval = max(0, interval)
+    total_time = 0.0
+    success, disk_count = False, 0
+    for attempt in range(1, retries + 1):
+        logger.info(f"[{namespace}] Validating {expected} disk(s) inside VM (attempt {attempt}/{retries})...")
+        success, disk_count, val_time = validate_disk_in_vm(
+            vm_ip, expected, ssh_config, baseline_disks=baseline_disks, logger=logger
+        )
+        total_time += val_time
+        if success:
+            break
+        if attempt < retries:
+            logger.info(f"[{namespace}] Found {disk_count}/{expected} disks, retrying in {interval}s...")
+            time.sleep(interval)
+    return success, disk_count, total_time
+
+
 def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                   storage_class: str, vm_ip: str, ssh_config: Optional[Dict],
                   skip_validation: bool, attach_timeout: int,
-                  logger, parallel: bool = False) -> Dict:
+                  logger, parallel: bool = False,
+                  validation_retries: int = DEFAULT_VALIDATION_RETRIES,
+                  validation_interval: int = DEFAULT_VALIDATION_INTERVAL) -> Dict:
     """Perform hotplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -610,21 +652,13 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
     # Validate inside VM (retry to allow disks to appear)
     if not skip_validation and vm_ip and ssh_config and result["disks_attached"] > 0:
-        max_retries = 3
-        wait_between = 10
-        for attempt in range(1, max_retries + 1):
-            logger.info(f"[{namespace}] Validating {result['disks_attached']} disk(s) inside VM (attempt {attempt}/{max_retries})...")
-            success, disk_count, val_time = validate_disk_in_vm(
-                vm_ip, result["disks_attached"], ssh_config,
-                baseline_disks=baseline_disks, logger=logger
-            )
-            result["validation_time"] += val_time
-            if success:
-                result["disks_validated"] = disk_count
-                break
-            if attempt < max_retries:
-                logger.info(f"[{namespace}] Found {disk_count}/{result['disks_attached']} disks, retrying in {wait_between}s...")
-                time.sleep(wait_between)
+        success, disk_count, val_time = validate_with_retries(
+            namespace, vm_ip, result["disks_attached"], ssh_config,
+            baseline_disks, validation_retries, validation_interval, logger
+        )
+        result["validation_time"] += val_time
+        if success:
+            result["disks_validated"] = disk_count
 
         if not success:
             result["disks_validated"] = 0
@@ -642,7 +676,9 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                    storage_class: str, ssh_config: Optional[Dict], skip_validation: bool,
                    attach_timeout: int, logger, baseline_disks: Optional[set] = None,
-                   parallel: bool = False) -> Dict:
+                   parallel: bool = False,
+                   validation_retries: int = DEFAULT_VALIDATION_RETRIES,
+                   validation_interval: int = DEFAULT_VALIDATION_INTERVAL) -> Dict:
     """Perform coldplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -752,21 +788,13 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         if vm_ip:
             logger.info(f"[{namespace}] Waiting for VM to be ready for validation...")
             time.sleep(10)
-            max_retries = 3
-            wait_between = 10
-            for attempt in range(1, max_retries + 1):
-                logger.info(f"[{namespace}] Validating {result['disks_attached']} disk(s) inside VM (attempt {attempt}/{max_retries})...")
-                success, disk_count, val_time = validate_disk_in_vm(
-                    vm_ip, result["disks_attached"], ssh_config,
-                    baseline_disks=baseline_disks, logger=logger
-                )
-                result["validation_time"] += val_time
-                if success:
-                    result["disks_validated"] = disk_count
-                    break
-                if attempt < max_retries:
-                    logger.info(f"[{namespace}] Found {disk_count}/{result['disks_attached']} disks, retrying in {wait_between}s...")
-                    time.sleep(wait_between)
+            success, disk_count, val_time = validate_with_retries(
+                namespace, vm_ip, result["disks_attached"], ssh_config,
+                baseline_disks, validation_retries, validation_interval, logger
+            )
+            result["validation_time"] += val_time
+            if success:
+                result["disks_validated"] = disk_count
 
             if not success:
                 result["disks_validated"] = 0
@@ -847,7 +875,9 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
                 namespace, vm_name, args.disks, args.disk_size,
                 args.storage_class, vm_ip, ssh_config,
                 args.skip_validation, args.attach_timeout, logger,
-                parallel=args.parallel_attach
+                parallel=args.parallel_attach,
+                validation_retries=args.validation_retries,
+                validation_interval=args.validation_interval
             )
             results.append(result)
 
@@ -869,7 +899,9 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
             namespace, vm_name, args.disks, args.disk_size,
             args.storage_class, ssh_config,
             args.skip_validation, args.attach_timeout, logger,
-            parallel=args.parallel_attach
+            parallel=args.parallel_attach,
+            validation_retries=args.validation_retries,
+            validation_interval=args.validation_interval
         )
         results.append(result)
 
