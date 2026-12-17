@@ -1,0 +1,288 @@
+"""Coldplug sequencing: wait for the VM template, then verify the new VMI.
+
+A small fake cluster drives run_cmd and a fake clock, so reconciliation delays are
+modelled without sleeping and every kubectl/virtctl call is recorded in order.
+"""
+import importlib.util
+import json
+import logging
+import pathlib
+import re
+import sys
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+spec = importlib.util.spec_from_file_location(
+    "disk_ops_cp", ROOT / "disk-ops-benchmark/measure-disk-ops.py")
+disk_ops = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(disk_ops)
+
+LOG = logging.getLogger("coldplug-test")
+NS, VM = "disk-ops-1", "disk-ops-vm"
+
+
+class FakeCluster:
+    """Just enough of KubeVirt: delayed template reconciliation, new VMI on start."""
+
+    def __init__(self, template_delay=0, drop_from_vmi=(), ready_delay=0,
+                 reject_addvolume=(), stop_delay=0, status_phase="Ready",
+                 reuse_uid=False):
+        self.now = 1000.0
+        self.template_delay = template_delay
+        self.drop_from_vmi = set(drop_from_vmi)
+        self.ready_delay = ready_delay
+        self.reject = set(reject_addvolume)
+        self.stop_delay = stop_delay
+        self.status_phase = status_phase
+        self.reuse_uid = reuse_uid
+        self.events = []
+        self.pending = []            # (apply_at, pvc)
+        self.template = []           # pvc names present as volume + disk
+        self.vmi = {"uid": "uid-old", "started": 0, "pvcs": [], "gone_at": None}
+        self.stopped_at = None
+        self.vmi_seq = 0
+        self.add_times = []          # (time, old VMI still present?) per addvolume
+
+    def vmi_present(self):
+        return self.vmi is not None
+
+    # --- fake clock -------------------------------------------------------
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def _reconcile(self):
+        for item in list(self.pending):
+            if self.now >= item[0]:
+                self.pending.remove(item)
+                self.template.append(item[1])
+        if self.vmi and self.vmi.get("gone_at") is not None and self.now >= self.vmi["gone_at"]:
+            self.vmi = None
+
+    # --- command dispatch ---------------------------------------------------
+    def run_cmd(self, cmd, timeout=60):
+        self._reconcile()
+        m = re.search(r"virtctl (stop|start|addvolume) \S+(?: --volume-name=(\S+))?", cmd)
+        if m:
+            return getattr(self, "_" + m.group(1))(m.group(2))
+        if "get vmi" in cmd and "jsonpath" in cmd and ".status.phase" in cmd:
+            if not self.vmi:
+                return 1, "", "NotFound"
+            return 0, "Running" if self.now >= self.vmi["started"] else "Scheduling", ""
+        if "get vmi" in cmd and "-o json" in cmd:
+            return 0, json.dumps(self._vmi_json()) if self.vmi else "", ""
+        if "get vm " in cmd and "-o json" in cmd:
+            return 0, json.dumps(self._vm_json()), ""
+        return 0, "", ""
+
+    def _stop(self, _):
+        self.events.append("stop")
+        if self.vmi:
+            self.vmi["gone_at"] = self.now + self.stop_delay
+        return 0, "", ""
+
+    def _addvolume(self, pvc):
+        self.events.append(f"addvolume:{pvc}")
+        self.add_times.append((self.now, self.vmi_present()))
+        if pvc in self.reject:
+            return 1, "", "rejected"
+        self.pending.append((self.now + self.template_delay, pvc))
+        return 0, "", ""
+
+    def _start(self, _):
+        # Snapshot the template as it is at the moment of the start call
+        self.events.append("start:" + ",".join(sorted(self.template)))
+        self.vmi_seq += 1
+        uid = "uid-old" if self.reuse_uid else f"uid-new-{self.vmi_seq}"
+        self.vmi = {"uid": uid, "started": self.now + 1, "ready_at": self.now + 1 + self.ready_delay,
+                    "pvcs": [p for p in self.template if p not in self.drop_from_vmi],
+                    "gone_at": None}
+        return 0, "", ""
+
+    def _spec(self, pvcs):
+        return {"volumes": [{"name": p, "persistentVolumeClaim": {"claimName": p}} for p in pvcs],
+                "domain": {"devices": {"disks": [{"name": p} for p in pvcs]}}}
+
+    def _vm_json(self):
+        return {"spec": {"template": {"spec": self._spec(self.template)}}}
+
+    def _vmi_json(self):
+        v = self.vmi
+        ready = self.now >= v.get("ready_at", 0)
+        status = []
+        for p in v["pvcs"]:
+            entry = {"name": p}
+            if self.status_phase == "boot":      # boot-time disk: no phase, target only
+                if ready:
+                    entry["target"] = "vdb"
+            else:
+                entry["phase"] = self.status_phase if ready else "AttachedToNode"
+            status.append(entry)
+        return {"metadata": {"uid": v["uid"]}, "spec": self._spec(v["pvcs"]),
+                "status": {"phase": "Running", "volumeStatus": status}}
+
+
+def run_coldplug(cluster, num_disks=4, parallel=True, skip_validation=True, attach_timeout=60,
+                 create_ok=True):
+    with mock.patch.object(disk_ops, "run_cmd", cluster.run_cmd), \
+            mock.patch.object(disk_ops, "create_pvc", return_value=create_ok), \
+            mock.patch.object(disk_ops.time, "time", cluster.time), \
+            mock.patch.object(disk_ops.time, "sleep", cluster.sleep):
+        return disk_ops.coldplug_disks(
+            NS, VM, num_disks, "1Gi", "sc", None, skip_validation, attach_timeout, LOG,
+            parallel=parallel)
+
+
+def accepted(cluster):
+    return sorted(e.split(":", 1)[1] for e in cluster.events if e.startswith("addvolume:"))
+
+
+class SuccessTests(unittest.TestCase):
+    def test_success_both_modes(self):
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                c = FakeCluster()
+                r = run_coldplug(c, parallel=parallel)
+                self.assertTrue(r["success"], r["errors"])
+                self.assertEqual((r["disks_accepted"], r["disks_attached"]), (4, 4))
+                self.assertEqual(len(r["attached_volumes"]), 4)
+                start = [e for e in c.events if e.startswith("start:")][0]
+                self.assertEqual(sorted(start[6:].split(",")), accepted(c))
+
+    def test_boot_time_disks_without_phase_use_target(self):
+        r = run_coldplug(FakeCluster(status_phase="boot", ready_delay=6))
+        self.assertTrue(r["success"], r["errors"])
+        self.assertEqual(r["disks_attached"], 4)
+
+
+class TemplateWaitTests(unittest.TestCase):
+    def test_start_waits_for_delayed_template_reconciliation(self):
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                c = FakeCluster(template_delay=20)
+                r = run_coldplug(c, parallel=parallel)
+                start = [e for e in c.events if e.startswith("start:")]
+                self.assertEqual(len(start), 1)
+                # every accepted PVC was already in the template when start was called
+                self.assertEqual(sorted(start[0][6:].split(",")), accepted(c))
+                self.assertTrue(r["success"], r["errors"])
+
+    def test_timeout_with_missing_entries_never_starts(self):
+        c = FakeCluster(template_delay=10_000)
+        with self.assertLogs(LOG, level="ERROR") as logs:
+            r = run_coldplug(c, attach_timeout=30)
+        self.assertFalse([e for e in c.events if e.startswith("start")])
+        self.assertFalse(r["success"])
+        self.assertEqual((r["disks_accepted"], r["disks_attached"]), (4, 0))
+        for name in accepted(c):
+            self.assertIn(name, "\n".join(logs.output))     # missing PVCs are logged
+            self.assertIn(name, " ".join(r["errors"]))
+        # accepted requests stay available for cleanup
+        self.assertEqual(len(r["attached_volumes"]), 4)
+
+    def test_failed_submission_does_not_start(self):
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                c = FakeCluster()
+                with mock.patch.object(disk_ops.uuid, "uuid4") as u:
+                    ids = iter(["aaaaaa1", "bbbbbb2", "cccccc3", "dddddd4"])
+                    u.side_effect = lambda: mock.Mock(hex=next(ids) + "0" * 25)
+                    c.reject = {"coldplug-disk-cccccc"}
+                    r = run_coldplug(c, parallel=parallel)
+                self.assertFalse([e for e in c.events if e.startswith("start")])
+                self.assertFalse(r["success"])
+                self.assertEqual(r["disks_accepted"], 3)
+                self.assertIn("coldplug-disk-cccccc", " ".join(r["errors"]))
+                self.assertEqual(len(r["attached_volumes"]), 3)
+
+    def test_failed_pvc_creation_does_not_start(self):
+        c = FakeCluster()
+        r = run_coldplug(c, create_ok=False)
+        self.assertFalse([e for e in c.events if e.startswith("start")])
+        self.assertFalse(r["success"])
+        self.assertEqual(r["disks_accepted"], 0)
+
+
+class VmiVerificationTests(unittest.TestCase):
+    def test_new_vmi_missing_disk_is_not_reported_attached_even_without_ssh(self):
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                c = FakeCluster()
+                # drop one coldplug PVC from the VMI once its name is known
+                orig = c._start
+
+                def start(_, orig=orig, c=c):
+                    c.drop_from_vmi = {sorted(c.template)[0]}
+                    return orig(_)
+                c._start = start
+                r = run_coldplug(c, parallel=parallel, skip_validation=True, attach_timeout=20)
+                self.assertFalse(r["success"])
+                self.assertEqual(r["disks_accepted"], 4)
+                self.assertEqual(r["disks_attached"], 3)     # not 4/4
+                self.assertTrue(any("not confirmed in new VMI" in e for e in r["errors"]))
+
+    def test_vmi_that_is_not_new_is_rejected(self):
+        r = run_coldplug(FakeCluster(reuse_uid=True), attach_timeout=10)
+        self.assertEqual(r["disks_attached"], 0)
+        self.assertFalse(r["success"])
+        self.assertTrue(any("pre-stop instance" in e for e in r["errors"]))
+
+    def test_volume_that_never_becomes_ready_is_not_counted(self):
+        r = run_coldplug(FakeCluster(status_phase="AttachedToNode"), attach_timeout=10)
+        self.assertEqual(r["disks_attached"], 0)
+        self.assertFalse(r["success"])
+
+    def test_readiness_is_polled_not_assumed(self):
+        c = FakeCluster(ready_delay=15)
+        r = run_coldplug(c, attach_timeout=60)
+        self.assertTrue(r["success"], r["errors"])
+
+
+class StopTests(unittest.TestCase):
+    def test_disks_not_added_until_old_vmi_is_gone(self):
+        c = FakeCluster(stop_delay=12)
+        run_coldplug(c)
+        self.assertEqual(c.events[0], "stop")
+        self.assertEqual(len(c.add_times), 4)
+        # no addvolume was issued while the old VMI still existed
+        self.assertFalse(any(old_present for _, old_present in c.add_times))
+        self.assertGreaterEqual(min(t for t, _ in c.add_times), 1000.0 + 12)
+
+    def test_kubectl_error_is_not_read_as_vmi_gone(self):
+        calls = {"n": 0}
+
+        def flaky(cmd, timeout=60):
+            if "virtctl stop" in cmd:
+                return 0, "", ""
+            calls["n"] += 1
+            return (1, "", "api down") if calls["n"] < 3 else (0, "", "")
+        clock = FakeCluster()
+        with mock.patch.object(disk_ops, "run_cmd", flaky), \
+                mock.patch.object(disk_ops.time, "time", clock.time), \
+                mock.patch.object(disk_ops.time, "sleep", clock.sleep):
+            self.assertTrue(disk_ops.stop_vm(NS, VM))
+        self.assertGreaterEqual(calls["n"], 3)    # errors were retried, not accepted
+
+    def test_stop_times_out_if_vmi_never_disappears(self):
+        c = FakeCluster()
+        c.vmi["gone_at"] = None
+        with mock.patch.object(disk_ops, "run_cmd", lambda cmd, timeout=60: (0, json.dumps({"metadata": {"uid": "u"}}), "")), \
+                mock.patch.object(disk_ops.time, "time", c.time), \
+                mock.patch.object(disk_ops.time, "sleep", c.sleep):
+            self.assertFalse(disk_ops.stop_vm(NS, VM, timeout=20))
+
+    def test_stop_failure_adds_nothing(self):
+        c = FakeCluster()
+        with mock.patch.object(disk_ops, "stop_vm", return_value=False):
+            r = run_coldplug(c)
+        self.assertFalse(r["success"])
+        self.assertEqual(accepted(c), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

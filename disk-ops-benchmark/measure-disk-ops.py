@@ -481,13 +481,40 @@ def validate_disk_in_vm(vm_ip: str, expected_disks: int, ssh_config: Dict,
     return success, len(new_disks), time.time() - start
 
 
+def get_vmi(namespace: str, vm_name: str) -> Tuple[str, Optional[Dict]]:
+    """Read the VMI. Returns ('present', obj), ('absent', None) or ('error', None).
+
+    Distinguishes "the VMI does not exist" from "kubectl failed", so callers never
+    mistake an API hiccup for a deleted VMI.
+    """
+    rc, out, _ = run_cmd(f"kubectl get vmi {vm_name} -n {namespace} -o json --ignore-not-found")
+    if rc != 0:
+        return 'error', None
+    if not out.strip():
+        return 'absent', None
+    try:
+        return 'present', json.loads(out)
+    except ValueError:
+        return 'error', None
+
+
+def get_vmi_uid(namespace: str, vm_name: str) -> Optional[str]:
+    """UID of the current VMI, or None if there is none (or it cannot be read)."""
+    state, vmi = get_vmi(namespace, vm_name)
+    return ((vmi or {}).get('metadata') or {}).get('uid') if state == 'present' else None
+
+
 def stop_vm(namespace: str, vm_name: str, timeout: int = 300) -> bool:
-    """Stop VM and wait for it to be stopped."""
+    """Stop the VM and wait until its VMI is confirmed deleted.
+
+    Only a successful lookup that finds no VMI counts as stopped; a failing
+    kubectl call keeps waiting rather than being read as "gone".
+    """
     run_cmd(f"virtctl stop {vm_name} -n {namespace}")
     start = time.time()
     while time.time() - start < timeout:
-        _, vmi_phase = get_vm_status(namespace, vm_name)
-        if vmi_phase == "Unknown" or vmi_phase == "":
+        state, _ = get_vmi(namespace, vm_name)
+        if state == 'absent':
             return True
         time.sleep(5)
     return False
@@ -504,6 +531,123 @@ def start_vm(namespace: str, vm_name: str, timeout: int = 300) -> Tuple[bool, fl
             return True, time.time() - start
         time.sleep(5)
     return False, time.time() - start
+
+
+def _disk_config(spec: Optional[Dict], pvc_names: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Check a VM template / VMI spec wires up each requested PVC.
+
+    For every PVC name, a volume must reference exactly that claim
+    (persistentVolumeClaim.claimName) AND a disk entry with that volume's name must
+    exist under domain.devices.disks. virtctl names the volume after the PVC, not
+    after the generated coldplug-vol-* label, so the claim is the key.
+
+    Returns (problems, volume_names): problems maps pvc -> reason for every PVC
+    that is not fully configured; volume_names maps pvc -> its volume name.
+    """
+    spec = spec or {}
+    volumes = spec.get('volumes') or []
+    disks = ((spec.get('domain') or {}).get('devices') or {}).get('disks') or []
+    disk_names = {d.get('name') for d in disks}
+    by_claim: Dict[str, List[str]] = {}
+    for vol in volumes:
+        claim = (vol.get('persistentVolumeClaim') or {}).get('claimName')
+        if claim:
+            by_claim.setdefault(claim, []).append(vol.get('name'))
+    problems, volume_names = {}, {}
+    for pvc in pvc_names:
+        vols = by_claim.get(pvc)
+        if not vols:
+            problems[pvc] = "no volume references this claim"
+            continue
+        with_disk = [v for v in vols if v in disk_names]
+        if not with_disk:
+            problems[pvc] = f"volume {vols[0]} has no matching disk entry"
+            continue
+        volume_names[pvc] = with_disk[0]
+    return problems, volume_names
+
+
+def template_disk_problems(vm_obj: Optional[Dict], pvc_names: List[str]) -> Dict[str, str]:
+    """PVCs not (yet) present as volume + disk in the VM template."""
+    spec = (((vm_obj or {}).get('spec') or {}).get('template') or {}).get('spec')
+    return _disk_config(spec, pvc_names)[0]
+
+
+def volume_status_problem(entry: Optional[Dict]) -> Optional[str]:
+    """Why a VMI volumeStatus entry does not yet show the disk as usable (None = ready).
+
+    Hotplug-style volumes report a phase and are ready only in 'Ready'. Boot-time
+    (coldplug) disks may have no phase at all, so for those the signal is that the
+    volume has been given a guest target device.
+    """
+    if not entry:
+        return "no volumeStatus entry"
+    phase = entry.get('phase')
+    if phase:
+        return None if phase == 'Ready' else f"volume phase is {phase}, not Ready"
+    return None if entry.get('target') else "volume has no phase and no target device yet"
+
+
+def vmi_disk_problems(vmi: Optional[Dict], pvc_names: List[str], old_uid: Optional[str]) -> Dict[str, str]:
+    """PVCs not confirmed in the (new) VMI: spec match plus per-volume readiness."""
+    if not vmi:
+        return {pvc: "VMI not found" for pvc in pvc_names}
+    uid = (vmi.get('metadata') or {}).get('uid')
+    if old_uid and uid == old_uid:
+        return {pvc: "VMI is the pre-stop instance, not a new one" for pvc in pvc_names}
+    problems, volume_names = _disk_config(vmi.get('spec'), pvc_names)
+    statuses = {e.get('name'): e for e in ((vmi.get('status') or {}).get('volumeStatus') or [])}
+    for pvc, vol_name in volume_names.items():
+        why = volume_status_problem(statuses.get(vol_name))
+        if why:
+            problems[pvc] = why
+    return problems
+
+
+def wait_for_template_disks(namespace: str, vm_name: str, pvc_names: List[str],
+                            timeout: int, poll_interval: float = 2) -> Dict[str, str]:
+    """Poll until every PVC is in the VM template as volume + disk, or `timeout`.
+
+    Returns {} when complete, otherwise {pvc: reason} for what is still missing.
+    """
+    deadline = time.time() + timeout
+    problems = {pvc: "VM template not read yet" for pvc in pvc_names}
+    while True:
+        rc, out, _ = run_cmd(f"kubectl get vm {vm_name} -n {namespace} -o json")
+        vm_obj = None
+        if rc == 0:
+            try:
+                vm_obj = json.loads(out)
+            except ValueError:
+                vm_obj = None
+        if vm_obj is not None:
+            problems = template_disk_problems(vm_obj, pvc_names)
+            if not problems:
+                return {}
+        else:
+            problems = {pvc: "could not read the VM" for pvc in pvc_names}
+        if time.time() >= deadline:
+            return problems
+        time.sleep(poll_interval)
+
+
+def wait_for_vmi_disks(namespace: str, vm_name: str, pvc_names: List[str],
+                       old_uid: Optional[str], timeout: int,
+                       poll_interval: float = 2) -> Tuple[List[str], Dict[str, str]]:
+    """Poll the new VMI until every PVC is configured and ready, or `timeout`.
+
+    Returns (confirmed_pvcs, problems) where problems maps each unconfirmed PVC to
+    the reason it was not confirmed.
+    """
+    deadline = time.time() + timeout
+    while True:
+        state, vmi = get_vmi(namespace, vm_name)
+        problems = (vmi_disk_problems(vmi, pvc_names, old_uid) if state == 'present'
+                    else {pvc: ("VMI not found" if state == 'absent' else "could not read the VMI")
+                          for pvc in pvc_names})
+        if not problems or time.time() >= deadline:
+            return [p for p in pvc_names if p not in problems], problems
+        time.sleep(poll_interval)
 
 
 def validate_with_retries(namespace: str, vm_ip: str, expected: int, ssh_config: Dict,
@@ -684,7 +828,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "namespace": namespace,
         "operation": "coldplug",
         "disks_requested": num_disks,
-        "disks_attached": 0,
+        "disks_accepted": 0,   # addvolume requests accepted (not yet proof of attachment)
+        "disks_attached": 0,   # confirmed in the new VMI
         "disks_validated": 0,
         "api_attach_time": 0,
         "vm_boot_time": 0,
@@ -695,7 +840,16 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     }
 
     start_total = time.time()
-    attached_volumes = []
+    # Accepted addvolume requests as (pvc_name, volume_name). Exposed on the result
+    # from the start (same list object) so cleanup still sees them if a later
+    # verification fails and we return early.
+    attached_volumes: List[Tuple[str, str]] = []
+    result["attached_volumes"] = attached_volumes
+    failed_requests: List[str] = []   # PVC create / addvolume failures
+
+    def finish() -> Dict:
+        result["total_time"] = time.time() - start_total
+        return result
 
     # Capture the baseline disk set before stopping (if not already provided)
     if not skip_validation and ssh_config and baseline_disks is None:
@@ -704,12 +858,14 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
             logger.debug(f"[{namespace}] Baseline disks before coldplug: {sorted(baseline_disks)}")
 
-    # Stop VM first
+    # Remember the running VMI so we can tell the restarted one apart from it
+    old_uid = get_vmi_uid(namespace, vm_name)
+
+    # Stop VM first; stop_vm returns only once the old VMI is confirmed deleted
     logger.info(f"[{namespace}] Stopping VM for coldplug...")
     if not stop_vm(namespace, vm_name):
-        result["errors"].append("Failed to stop VM")
-        result["total_time"] = time.time() - start_total
-        return result
+        result["errors"].append("Failed to stop VM (old VMI still present)")
+        return finish()
 
     # Attach disks while VM is stopped
     if parallel:
@@ -735,6 +891,7 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                 if success:
                     valid_disks.append(info)
                 else:
+                    failed_requests.append(info['pvc_name'])
                     result["errors"].append(f"Failed to create PVC {info['pvc_name']}")
 
         # Add all volumes in parallel
@@ -747,10 +904,11 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             for future in concurrent.futures.as_completed(vol_futures):
                 (success, api_time, err), info = future.result()
                 if success:
-                    result["disks_attached"] += 1
+                    result["disks_accepted"] += 1
                     attached_volumes.append((info["pvc_name"], info["volume_name"]))
                 else:
-                    result["errors"].append(f"Failed to add volume {info['volume_name']}: {err}")
+                    failed_requests.append(info['pvc_name'])
+                    result["errors"].append(f"Failed to add volume {info['pvc_name']}: {err}")
         result["api_attach_time"] = time.time() - api_start
     else:
         # Sequential
@@ -760,6 +918,7 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             volume_name = f"coldplug-vol-{disk_id}"
 
             if not create_pvc(namespace, pvc_name, disk_size, storage_class):
+                failed_requests.append(pvc_name)
                 result["errors"].append(f"Failed to create PVC {pvc_name}")
                 continue
 
@@ -767,22 +926,51 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             result["api_attach_time"] += api_time
 
             if success:
-                result["disks_attached"] += 1
+                result["disks_accepted"] += 1
                 attached_volumes.append((pvc_name, volume_name))
             else:
-                result["errors"].append(f"Failed to add volume {volume_name}: {err}")
+                failed_requests.append(pvc_name)
+                result["errors"].append(f"Failed to add volume {pvc_name}: {err}")
+
+    pvc_names = [pvc for pvc, _ in attached_volumes]
+
+    # Do not start the VM as if every disk were configured when a request failed
+    if failed_requests:
+        msg = f"VM not started: request failed for {', '.join(sorted(failed_requests))}"
+        logger.error(f"[{namespace}] {msg}")
+        result["errors"].append(msg)
+        return finish()
+
+    # addvolume returning 0 only means the request was accepted; wait for the VM
+    # template to actually reference every claim and carry its disk entry
+    if pvc_names:
+        missing = wait_for_template_disks(namespace, vm_name, pvc_names, attach_timeout)
+        if missing:
+            for pvc, why in sorted(missing.items()):
+                logger.error(f"[{namespace}] Not in VM template: {pvc} ({why})")
+            msg = f"VM not started: template missing {', '.join(sorted(missing))}"
+            result["errors"].append(msg)
+            return finish()
 
     # Start VM
-    logger.info(f"[{namespace}] Starting VM with {result['disks_attached']} new disks...")
+    logger.info(f"[{namespace}] Starting VM with {len(pvc_names)} new disks (template verified)...")
     success, boot_time = start_vm(namespace, vm_name)
     result["vm_boot_time"] = boot_time
 
     if not success:
         result["errors"].append("Failed to start VM")
-        result["total_time"] = time.time() - start_total
-        return result
+        return finish()
 
-    # Validate inside VM (retry to allow disks to appear)
+    # Confirm the new VMI carries the same volume/disk pairs and reports each ready.
+    # This is independent of --skip-validation (which only skips the guest SSH check).
+    if pvc_names:
+        confirmed, problems = wait_for_vmi_disks(namespace, vm_name, pvc_names, old_uid, attach_timeout)
+        result["disks_attached"] = len(confirmed)
+        for pvc, why in sorted(problems.items()):
+            logger.error(f"[{namespace}] Not confirmed in new VMI: {pvc} ({why})")
+            result["errors"].append(f"Disk {pvc} not confirmed in new VMI: {why}")
+
+    # Validate inside VM (retry to allow disks to appear); separate from the VMI check
     if not skip_validation and ssh_config and result["disks_attached"] > 0:
         vm_ip = wait_for_vm_ip(namespace, vm_name, timeout=120, logger=logger)
         if vm_ip:
@@ -799,12 +987,9 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             if not success:
                 result["disks_validated"] = 0
 
-    result["total_time"] = time.time() - start_total
     result["success"] = (result["disks_attached"] == num_disks and
                          (skip_validation or result["disks_validated"] >= num_disks))
-    result["attached_volumes"] = attached_volumes
-
-    return result
+    return finish()
 
 
 def unplug_disks(namespace: str, vm_name: str, volumes: List[Tuple[str, str]],
@@ -906,7 +1091,8 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
         results.append(result)
 
         status = "✓" if result["success"] else "✗"
-        logger.info(f"[{namespace}] Coldplug {status}: {result['disks_attached']}/{args.disks} attached, "
+        logger.info(f"[{namespace}] Coldplug {status}: {result['disks_attached']}/{args.disks} attached "
+                   f"({result.get('disks_accepted', 0)} requests accepted), "
                    f"boot={result['vm_boot_time']:.2f}s, total={result['total_time']:.2f}s")
 
         # Unplug if requested
@@ -960,6 +1146,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
         "coldplug": {
             "count": len(coldplug_results),
             "success_count": sum(1 for r in coldplug_results if r["success"]),
+            "total_disks_accepted": sum(r.get("disks_accepted", 0) for r in coldplug_results),
             "total_disks_attached": sum(r.get("disks_attached", 0) for r in coldplug_results),
             "total_disks_validated": sum(r.get("disks_validated", 0) for r in coldplug_results),
             "avg_api_attach_time": avg(coldplug_results, "api_attach_time"),
@@ -1036,7 +1223,8 @@ def print_summary(results: Dict, logger):
         cp = results["coldplug"]
         print(f"\nCOLDPLUG:")
         print(f"  Success Rate:      {cp['success_count']}/{cp['count']} ({100*cp['success_count']/cp['count']:.1f}%)")
-        print(f"  Disks Attached:    {cp['total_disks_attached']}")
+        print(f"  Disks Accepted:    {cp['total_disks_accepted']} (addvolume requests)")
+        print(f"  Disks Attached:    {cp['total_disks_attached']} (confirmed in VMI)")
         print(f"  Disks Validated:   {cp['total_disks_validated']}")
         print(f"  Avg API Time:      {cp['avg_api_attach_time']:.2f}s")
         print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s")
