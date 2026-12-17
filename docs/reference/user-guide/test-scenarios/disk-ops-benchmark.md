@@ -25,6 +25,10 @@ virtbench disk-ops --start 1 --end 10 --storage-class px-csi --disks 3 \
 virtbench disk-ops --start 1 --end 5 --storage-class px-csi \
   --operation coldplug --create-vms --save-results
 
+# Clean up a previous run: just its disks, or its namespaces and VMs too
+virtbench disk-ops --start 1 --end 60 --cleanup-only
+virtbench disk-ops --start 1 --end 60 --cleanup-only --delete-vms
+
 # All operations with unplug test and cleanup
 virtbench disk-ops --start 1 --end 10 --storage-class px-csi \
   --operation all --create-vms --test-unplug --cleanup
@@ -104,7 +108,10 @@ password-based (`--vm-user` / `--vm-password`).
 | `--save-results` | `false` | Save results to JSON/CSV |
 | `--px-version` | `px-unknown` | Storage driver/version label for the results folder |
 | `--disk-type` | `1-disk` | Disk type label for the results folder |
-| `--cleanup` | `false` | Remove hotplugged disks (and created VMs) after test |
+| `--cleanup` | `false` | After the test, remove the disks it added (and the VMs and namespaces too with `--create-vms`) |
+| `--cleanup-only` | `false` | Only clean up a previous run in `--start`..`--end`; no VMs created, no tests run. `--storage-class` is not needed |
+| `--delete-vms` | `false` | Cleanup deletes whole namespaces, VMs included (implied by `--cleanup` with `--create-vms`) |
+| `--cleanup-timeout` | `600` | Seconds to wait for cleanup deletions to finish |
 
 ## Metrics
 

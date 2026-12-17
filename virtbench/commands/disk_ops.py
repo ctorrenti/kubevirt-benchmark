@@ -16,7 +16,7 @@ console = Console()
 @click.command('disk-ops')
 @click.option('--start', '-s', required=True, type=int, help='Start namespace index')
 @click.option('--end', '-e', required=True, type=int, help='End namespace index')
-@click.option('--storage-class', required=True, help='Storage class for PVCs')
+@click.option('--storage-class', default=None, help='Storage class for PVCs (required unless --cleanup-only)')
 @click.option('--operation', default='all', type=click.Choice(['hotplug', 'coldplug', 'all']),
               help='Operation type (default: all)')
 @click.option('--disks', default=1, type=int, help='Number of disks per VM')
@@ -43,6 +43,13 @@ console = Console()
               help='Attempts to see the new disks inside the VM before failing')
 @click.option('--validation-interval', default=10, type=click.IntRange(min=0), show_default=True,
               help='Seconds to wait between validation attempts')
+@click.option('--cleanup-only', is_flag=True,
+              help='Only clean up a previous run in --start..--end (no tests); disks by default, '
+                   'add --delete-vms to delete the namespaces too')
+@click.option('--delete-vms', is_flag=True,
+              help='Cleanup deletes whole namespaces, VMs included (implied by --cleanup with --create-vms)')
+@click.option('--cleanup-timeout', default=600, type=int, show_default=True,
+              help='Seconds to wait for cleanup deletions to finish')
 @click.option('--results-dir', default='results', help='Base directory for results')
 @click.option('--save-results', is_flag=True, help='Save results to JSON/CSV files')
 @click.option('--px-version', default='px-unknown', help='Storage driver/version label for results folder')
@@ -83,11 +90,18 @@ def disk_ops(ctx, **kwargs):
       virtbench disk-ops --start 1 --end 5 --storage-class px-csi \\
           --operation coldplug --vm-password mypass --save-results
     \b
+      # Clean up a previous run: delete its disks, or its namespaces/VMs too
+      virtbench disk-ops --start 1 --end 60 --cleanup-only
+      virtbench disk-ops --start 1 --end 60 --cleanup-only --delete-vms
+    \b
       # All operations with unplug test and cleanup
       virtbench disk-ops --start 1 --end 10 --storage-class px-csi \\
           --operation all --create-vms --test-unplug --cleanup
     """
     print_banner("Disk Operations Benchmark")
+
+    if not kwargs['cleanup_only'] and not kwargs['storage_class']:
+        raise click.UsageError('--storage-class is required unless --cleanup-only is given')
 
     repo_root = ctx.obj.repo_root
     script_path = repo_root / 'disk-ops-benchmark' / 'measure-disk-ops.py'
@@ -127,6 +141,7 @@ def disk_ops(ctx, **kwargs):
         'concurrency': kwargs['concurrency'],
         'attach-timeout': kwargs['attach_timeout'],
         'vm-timeout': kwargs['vm_timeout'],
+        'cleanup-timeout': kwargs['cleanup_timeout'],
         'validation-retries': kwargs['validation_retries'],
         'validation-interval': kwargs['validation_interval'],
         'results-dir': kwargs['results_dir'],
@@ -156,6 +171,10 @@ def disk_ops(ctx, **kwargs):
         python_args['save-results'] = True
     if kwargs['cleanup']:
         python_args['cleanup'] = True
+    if kwargs['cleanup_only']:
+        python_args['cleanup-only'] = True
+    if kwargs['delete_vms']:
+        python_args['delete-vms'] = True
 
     cmd = build_python_command(script_path, python_args)
 

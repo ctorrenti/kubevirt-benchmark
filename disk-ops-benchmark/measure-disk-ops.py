@@ -37,6 +37,9 @@ DEFAULT_ATTACH_TIMEOUT = 300
 DEFAULT_VM_TIMEOUT = 600
 DEFAULT_VALIDATION_RETRIES = 3
 DEFAULT_VALIDATION_INTERVAL = 10
+DEFAULT_CLEANUP_TIMEOUT = 600
+# PVC name prefixes this benchmark creates (see hotplug_disks / coldplug_disks)
+DISK_PVC_PREFIXES = ('hotplug-disk-', 'coldplug-disk-')
 DEFAULT_VM_USER = 'cloud-user'
 DEFAULT_VM_PASSWORD = 'changeme'
 DEFAULT_SSH_POD = 'ssh-test-pod'
@@ -63,7 +66,8 @@ Examples:
     # Required arguments
     parser.add_argument('--start', '-s', type=int, required=True, help='Start namespace index')
     parser.add_argument('--end', '-e', type=int, required=True, help='End namespace index')
-    parser.add_argument('--storage-class', type=str, required=True, help='Storage class for PVCs')
+    parser.add_argument('--storage-class', type=str, default=None,
+                        help='Storage class for PVCs (required unless --cleanup-only)')
 
     # Operation settings
     parser.add_argument('--operation', type=str, default='all',
@@ -107,7 +111,18 @@ Examples:
     parser.add_argument('--px-version', type=str, default='px-unknown', help='Portworx version for results grouping')
     parser.add_argument('--disk-type', type=str, default=None,
                         help='Disk type label for results grouping (default: <disks>-disk)')
-    parser.add_argument('--cleanup', action='store_true', help='Remove hotplugged disks after test')
+    parser.add_argument('--cleanup', action='store_true',
+                        help='After the test, remove the disks it added (and the VMs/namespaces '
+                             'too when used with --create-vms)')
+    parser.add_argument('--cleanup-only', action='store_true',
+                        help='Only clean up a previous run in namespaces --start..--end '
+                             '(no VMs created, no tests run). Removes the hotplug-disk-*/coldplug-disk-* '
+                             'PVCs; add --delete-vms to delete the namespaces (and so the VMs) as well')
+    parser.add_argument('--delete-vms', action='store_true',
+                        help='Cleanup deletes the whole namespaces, VMs included '
+                             '(implied by --cleanup together with --create-vms)')
+    parser.add_argument('--cleanup-timeout', type=int, default=DEFAULT_CLEANUP_TIMEOUT,
+                        help=f'Seconds to wait for deletions to finish (default: {DEFAULT_CLEANUP_TIMEOUT}s)')
 
     # Logging
     parser.add_argument('--log-level', type=str, default='INFO',
@@ -116,6 +131,8 @@ Examples:
                         help='Log file path (logs also go to the console)')
 
     args = parser.parse_args()
+    if not args.cleanup_only and not args.storage_class:
+        parser.error('--storage-class is required unless --cleanup-only is given')
     if args.validation_retries < 1:
         parser.error('--validation-retries must be at least 1')
     if args.validation_interval < 0:
@@ -992,6 +1009,129 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     return finish()
 
 
+def list_existing_namespaces(namespaces: List[str]) -> Optional[List[str]]:
+    """Which of `namespaces` exist, in one kubectl call. None if the lookup failed."""
+    rc, out, _ = run_cmd("kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'", timeout=120)
+    if rc != 0:
+        return None
+    present = set(out.split())
+    return [ns for ns in namespaces if ns in present]
+
+
+def delete_namespaces(namespaces: List[str], timeout: int, logger,
+                      poll_interval: float = 5, chunk: int = 50) -> List[str]:
+    """Delete namespaces (and so their VMs, VMIs and PVCs) all at once.
+
+    Deletions are submitted in a few batched kubectl calls with --wait=false, then a
+    single poll waits for all of them together, instead of one blocking delete after
+    another. Returns the namespaces still present after `timeout` seconds.
+    """
+    for i in range(0, len(namespaces), chunk):
+        names = " ".join(namespaces[i:i + chunk])
+        rc, _, err = run_cmd(f"kubectl delete namespace {names} --wait=false --ignore-not-found", timeout=180)
+        if rc != 0:
+            logger.warning(f"kubectl delete namespace reported an error: {err}")
+
+    deadline = time.time() + timeout
+    remaining = list(namespaces)
+    last_logged = None
+    while remaining:
+        existing = list_existing_namespaces(remaining)
+        if existing is not None:
+            remaining = existing
+            if not remaining:
+                break
+            if last_logged != len(remaining):
+                logger.info(f"Waiting for {len(remaining)} namespace(s) to finish terminating...")
+                last_logged = len(remaining)
+        if time.time() >= deadline:
+            break
+        time.sleep(poll_interval)
+    return remaining
+
+
+def cleanup_disks_in_namespace(namespace: str, vm_name: str, timeout: int, logger,
+                               poll_interval: float = 3) -> Tuple[int, List[str]]:
+    """Detach and delete this benchmark's disks in one namespace.
+
+    Finds them by PVC name prefix (so disks left by failed or interrupted runs are
+    included, not just those a result recorded). Returns (pvcs_found, pvcs_still_present).
+    """
+    rc, out, _ = run_cmd(f"kubectl get pvc -n {namespace} -o jsonpath='{{.items[*].metadata.name}}'")
+    pvcs = [n for n in out.split() if n.startswith(DISK_PVC_PREFIXES)] if rc == 0 else []
+    if not pvcs:
+        return 0, []
+
+    # Only ask the VM to drop volumes it actually references
+    rc, out, _ = run_cmd(f"kubectl get vm {vm_name} -n {namespace} "
+                         f"-o jsonpath='{{.spec.template.spec.volumes[*].persistentVolumeClaim.claimName}}'")
+    in_vm = set(out.split()) if rc == 0 else set()
+    for pvc in pvcs:
+        if pvc in in_vm:
+            remove_volume(namespace, vm_name, pvc)
+
+    run_cmd(f"kubectl delete pvc {' '.join(pvcs)} -n {namespace} --wait=false --ignore-not-found")
+
+    deadline = time.time() + timeout
+    remaining = pvcs
+    while True:
+        rc, out, _ = run_cmd(f"kubectl get pvc -n {namespace} -o jsonpath='{{.items[*].metadata.name}}'")
+        if rc == 0:
+            present = set(out.split())
+            remaining = [p for p in pvcs if p in present]
+            if not remaining:
+                return len(pvcs), []
+        if time.time() >= deadline:
+            return len(pvcs), remaining
+        time.sleep(poll_interval)
+
+
+def run_cleanup(namespaces: List[str], vm_name: str, delete_vms: bool, concurrency: int,
+                timeout: int, logger) -> bool:
+    """Clean up a benchmark run across `namespaces`. Returns True if everything is gone."""
+    started = time.time()
+    ok = True
+    if delete_vms:
+        existing = list_existing_namespaces(namespaces)
+        if existing is None:
+            logger.error("Could not list namespaces; is the cluster reachable?")
+            return False
+        if not existing:
+            logger.info("None of the target namespaces exist; nothing to clean up.")
+            return True
+        logger.info(f"Deleting {len(existing)}/{len(namespaces)} namespace(s) (VMs, disks and all)...")
+        left = delete_namespaces(existing, timeout, logger)
+        if left:
+            ok = False
+            shown = ", ".join(left[:10]) + (" ..." if len(left) > 10 else "")
+            logger.warning(f"{len(left)} namespace(s) still terminating after {timeout}s: {shown}")
+    else:
+        logger.info(f"Removing disk-ops disks in {len(namespaces)} namespace(s)...")
+        found = 0
+        stuck: List[str] = []
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as executor:
+            futures = {executor.submit(cleanup_disks_in_namespace, ns, vm_name, timeout, logger): ns
+                       for ns in namespaces}
+            for future in as_completed(futures):
+                ns = futures[future]
+                try:
+                    n, left = future.result()
+                except Exception as e:
+                    logger.error(f"[{ns}] Cleanup error: {e}")
+                    ok = False
+                    continue
+                found += n
+                stuck.extend(f"{ns}/{p}" for p in left)
+        logger.info(f"Removed {found - len(stuck)}/{found} disk PVC(s)")
+        if stuck:
+            ok = False
+            shown = ", ".join(stuck[:10]) + (" ..." if len(stuck) > 10 else "")
+            logger.warning(f"{len(stuck)} PVC(s) still present after {timeout}s "
+                           f"(still attached to a running VM?): {shown}")
+    logger.info(f"Cleanup finished in {time.time() - started:.1f}s")
+    return ok
+
+
 def unplug_disks(namespace: str, vm_name: str, volumes: List[Tuple[str, str]],
                  logger) -> Dict:
     """Remove hotplugged disks. volumes is list of (pvc_name, volume_name)."""
@@ -1248,6 +1388,13 @@ def main():
     args = parse_args()
     logger = setup_logging(args.log_level, args.log_file)
 
+    if args.cleanup_only:
+        targets = [f"{args.namespace_prefix}-{i}" for i in range(args.start, args.end + 1)]
+        what = "namespaces (VMs included)" if args.delete_vms else "benchmark disks"
+        logger.info(f"Cleanup only: {what} in {targets[0]} .. {targets[-1]} ({len(targets)} namespaces)")
+        sys.exit(0 if run_cleanup(targets, args.vm_name, args.delete_vms, args.concurrency,
+                                  args.cleanup_timeout, logger) else 1)
+
     created_ssh_pod = False
     validate = not args.skip_validation
     # SSH config for the persistent helper pod (only used when validating).
@@ -1276,6 +1423,7 @@ def main():
 
     # Generate namespace list
     namespaces = [f"{args.namespace_prefix}-{i}" for i in range(args.start, args.end + 1)]
+    all_namespaces = list(namespaces)   # cleanup covers these, even if some VMs never ran
 
     try:
         # Ensure the persistent SSH helper pod exists when validation is enabled.
@@ -1394,22 +1542,8 @@ def main():
 
         # Cleanup if requested
         if args.cleanup:
-            logger.info("\nCleaning up hotplugged disks...")
-            for result in all_results:
-                if result.get("attached_volumes"):
-                    for pvc_name, volume_name in result["attached_volumes"]:
-                        ns = result["namespace"]
-                        remove_volume(ns, args.vm_name, pvc_name)
-                        delete_pvc(ns, pvc_name)
-
-            # Cleanup VMs and namespaces if we created them
-            if args.create_vms:
-                logger.info("Cleaning up VMs and namespaces...")
-                for ns in namespaces:
-                    run_cmd(f"kubectl delete vm {args.vm_name} -n {ns} --ignore-not-found")
-                    run_cmd(f"kubectl delete namespace {ns} --ignore-not-found")
-
-            logger.info("Cleanup complete")
+            run_cleanup(all_namespaces, args.vm_name, args.delete_vms or args.create_vms,
+                        args.concurrency, args.cleanup_timeout, logger)
 
     finally:
         # Remove the SSH helper pod only if we created it and cleanup was requested.
