@@ -1116,11 +1116,11 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
         return round(sum(vals) / len(vals), 3) if vals else 0
 
     def pct(lst, *keys):
-        """p10/p50/p90 per timing key, over the same values avg() uses."""
+        """p50/p90/p95 per timing key, over the same values avg() uses."""
         out = {}
         for key in keys:
             vals = [r.get(key, 0) for r in lst if r.get(key)]
-            for p in (10, 50, 90):
+            for p in (50, 90, 95):
                 out[f"p{p}_{key}"] = percentile(vals, p) or 0
         return out
 
@@ -1196,8 +1196,8 @@ def save_results(results: Dict, results_dir: str, px_version: str, disk_type: st
 
 
 def fmt_pct(stats: Dict, key: str) -> str:
-    """'p10 / p50 / p90s' for one timing key of an aggregated section."""
-    return " / ".join(f"{stats.get(f'p{p}_{key}', 0):.2f}" for p in (10, 50, 90)) + "s"
+    """'p50 / p90 / p95s' for one timing key of an aggregated section."""
+    return " / ".join(f"{stats.get(f'p{p}_{key}', 0):.2f}" for p in (50, 90, 95)) + "s"
 
 
 def print_summary(results: Dict, logger):
@@ -1215,9 +1215,9 @@ def print_summary(results: Dict, logger):
         print(f"  Avg API Time:      {hp['avg_api_attach_time']:.2f}s")
         print(f"  Avg Volume Ready:  {hp['avg_volume_ready_time']:.2f}s")
         print(f"  Avg Total Time:    {hp['avg_total_time']:.2f}s")
-        print(f"  P10/P50/P90 API:   {fmt_pct(hp, 'api_attach_time')}")
-        print(f"  P10/P50/P90 Ready: {fmt_pct(hp, 'volume_ready_time')}")
-        print(f"  P10/P50/P90 Total: {fmt_pct(hp, 'total_time')}")
+        print(f"  P50/P90/P95 API:   {fmt_pct(hp, 'api_attach_time')}")
+        print(f"  P50/P90/P95 Ready: {fmt_pct(hp, 'volume_ready_time')}")
+        print(f"  P50/P90/P95 Total: {fmt_pct(hp, 'total_time')}")
 
     if results.get("coldplug"):
         cp = results["coldplug"]
@@ -1229,9 +1229,9 @@ def print_summary(results: Dict, logger):
         print(f"  Avg API Time:      {cp['avg_api_attach_time']:.2f}s")
         print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
-        print(f"  P10/P50/P90 API:   {fmt_pct(cp, 'api_attach_time')}")
-        print(f"  P10/P50/P90 Boot:  {fmt_pct(cp, 'vm_boot_time')}")
-        print(f"  P10/P50/P90 Total: {fmt_pct(cp, 'total_time')}")
+        print(f"  P50/P90/P95 API:   {fmt_pct(cp, 'api_attach_time')}")
+        print(f"  P50/P90/P95 Boot:  {fmt_pct(cp, 'vm_boot_time')}")
+        print(f"  P50/P90/P95 Total: {fmt_pct(cp, 'total_time')}")
 
     if results.get("unplug"):
         up = results["unplug"]
@@ -1239,7 +1239,7 @@ def print_summary(results: Dict, logger):
         print(f"  Success Rate:      {up['success_count']}/{up['count']} ({100*up['success_count']/up['count']:.1f}%)")
         print(f"  Disks Removed:     {up['total_disks_removed']}")
         print(f"  Avg Total Time:    {up['avg_total_time']:.2f}s")
-        print(f"  P10/P50/P90 Total: {fmt_pct(up, 'total_time')}")
+        print(f"  P50/P90/P95 Total: {fmt_pct(up, 'total_time')}")
 
     print("=" * 70)
 

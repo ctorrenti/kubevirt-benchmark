@@ -1,4 +1,4 @@
-"""p10/p50/p90 in datasource-clone, disk-ops and chaos-benchmark summaries."""
+"""p50/p90/p95 in datasource-clone, disk-ops and chaos-benchmark summaries."""
 import contextlib
 import importlib.util
 import io
@@ -26,20 +26,21 @@ def load(name, rel):
 disk_ops = load("disk_ops", "disk-ops-benchmark/measure-disk-ops.py")
 chaos = load("chaos", "chaos-benchmark/measure-chaos.py")
 
-# 10 values 1..10 -> nearest rank: p10=1, p50=5, p90=9
+# 10 values 1..10 -> nearest rank: p50=5, p90=9, p95=10
 SERIES = [float(i) for i in range(1, 11)]
 
 
 class DatasourceCloneTests(unittest.TestCase):
-    def test_summary_json_and_csv_have_p10(self):
+    def test_summary_json_and_csv_have_percentiles(self):
         results = [(f"ns{i}", float(i), float(i), float(i), True) for i in range(1, 11)]
         with tempfile.TemporaryDirectory() as d:
             paths = common.save_results(SimpleNamespace(namespace_prefix="x", start=1, end=10), results, base_dir=d)
             summary = json.load(open(paths[2]))
             header = open(paths[3]).readline().strip().split(",")
         running = next(m for m in summary["metrics"] if m["metric"] == "running_time_sec")
-        self.assertEqual((running["p10"], running["p50"], running["p90"]), (1, 5, 9))
-        self.assertIn("p10", header)
+        self.assertEqual((running["p50"], running["p90"], running["p95"]), (5, 9, 10))
+        self.assertNotIn("p10", header)
+        self.assertIn("p95", header)
 
     def test_console_table_prints_percentiles(self):
         results = [(f"ns{i}", float(i), float(i), float(i), True) for i in range(1, 11)]
@@ -47,8 +48,8 @@ class DatasourceCloneTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             common.print_summary_table(results)
         text = out.getvalue()
-        self.assertIn("P10/P50/P90 Running:    1.00s / 5.00s / 9.00s", text)
-        self.assertIn("P10/P50/P90 Clone:      1.00s / 5.00s / 9.00s", text)
+        self.assertIn("P50/P90/P95 Running:    5.00s / 9.00s / 10.00s", text)
+        self.assertIn("P50/P90/P95 Clone:      5.00s / 9.00s / 10.00s", text)
 
 
 class DiskOpsTests(unittest.TestCase):
@@ -58,12 +59,12 @@ class DiskOpsTests(unittest.TestCase):
                  "validation_time": v, "total_time": v} for i, v in enumerate(SERIES)]
         hp = disk_ops.aggregate_results(rows, {})["hotplug"]
         self.assertEqual(hp["avg_total_time"], 5.5)
-        self.assertEqual((hp["p10_total_time"], hp["p50_total_time"], hp["p90_total_time"]), (1, 5, 9))
+        self.assertEqual((hp["p50_total_time"], hp["p90_total_time"], hp["p95_total_time"]), (5, 9, 10))
         self.assertEqual(hp["p90_api_attach_time"], 9)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             disk_ops.print_summary({"hotplug": hp}, mock.Mock())
-        self.assertIn("P10/P50/P90 Total: 1.00 / 5.00 / 9.00s", out.getvalue())
+        self.assertIn("P50/P90/P95 Total: 5.00 / 9.00 / 10.00s", out.getvalue())
 
     def test_unplug_and_empty_sections(self):
         rows = [{"namespace": "n", "operation": "unplug", "success": True, "disks_removed": 1, "total_time": 3.0}]
@@ -75,7 +76,7 @@ class DiskOpsTests(unittest.TestCase):
 class ChaosTests(unittest.TestCase):
     def test_summarize_durations(self):
         s = common.summarize_durations(SERIES)
-        self.assertEqual((s["count"], s["avg"], s["p10"], s["p50"], s["p90"], s["max"]), (10, 5.5, 1, 5, 9, 10))
+        self.assertEqual((s["count"], s["avg"], s["p50"], s["p90"], s["p95"], s["max"]), (10, 5.5, 5, 9, 10, 10))
         self.assertIsNone(common.summarize_durations([])["p50"])
 
     def test_timings_are_saved_to_json_and_csv(self):
@@ -88,7 +89,7 @@ class ChaosTests(unittest.TestCase):
             csv_text = open(os.path.join(out, "chaos_benchmark_timings.csv")).read()
         self.assertEqual(detailed["timings"]["resize_volume"]["p90"], 9)
         self.assertEqual(summary["timings"]["resize_volume"]["p50"], 5)
-        self.assertIn("resize_volume,10,5.5,1.0,10.0,1.0,5.0,9.0", csv_text)
+        self.assertIn("resize_volume,10,5.5,1.0,10.0,5.0,9.0,10.0", csv_text)
 
     def test_wait_records_per_vm_durations_from_given_start(self):
         since = {"a": 100.0, "b": 100.0}
@@ -129,10 +130,10 @@ class DashboardTests(unittest.TestCase):
         if not self.has_pandas:
             self.skipTest("pandas not installed")
         summary = {"metrics": [{"metric": "running_time_sec", "avg": 5.5, "max": 10, "min": 1,
-                                "p10": 1, "p50": 5, "p90": 9, "count": 10}]}
+                                "p50": 5, "p90": 9, "p95": 10, "count": 10}]}
         df, _, _ = self.dash.summary_to_df(summary)
         self.assertEqual(list(df.columns), ["Metric", "Average (s)", "Max (s)", "Min (s)",
-                                            "P10 (s)", "P50 (s)", "P90 (s)", "Count"])
+                                            "P50 (s)", "P90 (s)", "P95 (s)", "Count"])
         self.assertEqual(df.iloc[0]["P90 (s)"], 9)
 
     def test_summary_table_unchanged_for_old_results(self):
@@ -161,16 +162,16 @@ class DashboardTests(unittest.TestCase):
                  "validation_time": v, "total_time": v} for i, v in enumerate(SERIES)]
         new = disk_ops.aggregate_results(rows, {})
         old = json.loads(json.dumps(new, default=str))
-        for k in [k for k in old["hotplug"] if k.startswith(("p10_", "p50_", "p90_"))]:
+        for k in [k for k in old["hotplug"] if k.startswith(("p50_", "p90_", "p95_"))]:
             del old["hotplug"][k]
         with tempfile.TemporaryDirectory() as d:
             folder = pathlib.Path(d)
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Total Time P10 / P50 / P90", html)
-            self.assertIn("1.000 / 5.000 / 9.000 s", html)
+            self.assertIn("Total Time P50 / P90 / P95", html)
+            self.assertIn("5.000 / 9.000 / 10.000 s", html)
             (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
-            self.assertNotIn("P10 / P50 / P90", self.dash.build_disk_ops_content(folder, "u"))
+            self.assertNotIn("P50 / P90 / P95", self.dash.build_disk_ops_content(folder, "u"))
 
 
 if __name__ == "__main__":

@@ -168,14 +168,14 @@ def summary_to_df(summary_json):
             "Min (s)": round(m.get("min", 0), 2) if m.get("min") is not None else None,
         }
         # Percentiles exist only in newer results; older summaries simply lack the columns
-        for key, label in (("p10", "P10 (s)"), ("p50", "P50 (s)"), ("p90", "P90 (s)")):
+        for key, label in (("p50", "P50 (s)"), ("p90", "P90 (s)"), ("p95", "P95 (s)")):
             row[label] = round(m[key], 2) if m.get(key) is not None else None
         row["Count"] = m.get("count", "")
         rows.append(row)
 
     df = pd.DataFrame(rows)
     # Drop percentile columns when no metric has them (results from before they were recorded)
-    df = df.drop(columns=[c for c in ("P10 (s)", "P50 (s)", "P90 (s)")
+    df = df.drop(columns=[c for c in ("P50 (s)", "P90 (s)", "P95 (s)")
                           if c in df.columns and df[c].isna().all()])
     total_info = {
         "total_vms": summary_json.get("total_vms"),
@@ -510,15 +510,15 @@ def build_capacity_content(folder: Path, uid: str) -> str:
             continue
         timing_rows += (
             f"<tr><th>{timing_names.get(op, op)}</th><td>{st['count']}</td>"
-            f"<td>{st['avg']:,.2f}</td><td>{st['p10']:,.2f}</td><td>{st['p50']:,.2f}</td>"
-            f"<td>{st['p90']:,.2f}</td><td>{st['max']:,.2f}</td></tr>"
+            f"<td>{st['avg']:,.2f}</td><td>{st['p50']:,.2f}</td><td>{st['p90']:,.2f}</td>"
+            f"<td>{st['p95']:,.2f}</td><td>{st['max']:,.2f}</td></tr>"
         )
     timings_html = ""
     if timing_rows:
         timings_html = f"""
       <h4 class="mt-4">Operation Timings (s)</h4>
       <table class="table table-bordered table-striped w-auto">
-        <thead class="table-dark"><tr><th>Operation</th><th>Count</th><th>Avg</th><th>P10</th><th>P50</th><th>P90</th><th>Max</th></tr></thead>
+        <thead class="table-dark"><tr><th>Operation</th><th>Count</th><th>Avg</th><th>P50</th><th>P90</th><th>P95</th><th>Max</th></tr></thead>
         <tbody>{timing_rows}</tbody>
       </table>
         """
@@ -1444,11 +1444,11 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     """
 
     def pct_row(label, d, key):
-        """'P10 / P50 / P90' row; blank for results recorded before percentiles existed."""
-        cells = [d.get(f"p{p}_{key}") for p in (10, 50, 90)]
+        """'P50 / P90 / P95' row; blank for results recorded before percentiles existed."""
+        cells = [d.get(f"p{p}_{key}") for p in (50, 90, 95)]
         if any(c is None for c in cells):
             return ""
-        return f"<tr><th>{label} P10 / P50 / P90</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
+        return f"<tr><th>{label} P50 / P90 / P95</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
 
     # Operation summary tables
     def op_table(title, d, extra_rows=""):
