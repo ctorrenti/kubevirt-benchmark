@@ -1486,6 +1486,7 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Disks Validated</th><td>{hotplug.get('total_disks_validated', 0)}</td></tr>
     <tr><th>Avg API Attach</th><td>{hotplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg Volume Ready</th><td>{hotplug.get('avg_volume_ready_time', 0):.3f} s</td></tr>
+    <tr><th>Avg Baseline (not in Total)</th><td>{hotplug.get('avg_baseline_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{hotplug.get('avg_validation_time', 0):.3f} s</td></tr>
     {pct_row('API Attach', hotplug, 'api_attach_time')}
     {pct_row('Volume Ready', hotplug, 'volume_ready_time')}
@@ -1497,6 +1498,7 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Disks Validated</th><td>{coldplug.get('total_disks_validated', 0)}</td></tr>
     <tr><th>Avg API Attach</th><td>{coldplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg VM Boot</th><td>{coldplug.get('avg_vm_boot_time', 0):.3f} s</td></tr>
+    <tr><th>Avg Baseline (not in Total)</th><td>{coldplug.get('avg_baseline_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{coldplug.get('avg_validation_time', 0):.3f} s</td></tr>
     {pct_row('API Attach', coldplug, 'api_attach_time')}
     {pct_row('VM Boot', coldplug, 'vm_boot_time')}

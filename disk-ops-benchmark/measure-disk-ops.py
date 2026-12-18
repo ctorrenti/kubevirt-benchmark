@@ -798,21 +798,26 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "api_attach_time": 0,
         "volume_ready_time": 0,
         "volume_phases": {},     # phase -> seconds until the VM's slowest disk first reached it
+        "baseline_time": 0,      # reading the guest's disks beforehand; not part of total_time
         "validation_time": 0,
         "total_time": 0,
         "success": False,
         "errors": []
     }
 
+    # Capture the baseline disk set before hotplug (for set-difference validation).
+    # It depends on how soon the guest answers SSH, not on attaching, so it is timed
+    # on its own (baseline_time) and the total_time clock starts after it.
+    baseline_disks = set()
+    if not skip_validation and vm_ip and ssh_config:
+        baseline_start = time.time()
+        baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
+        result["baseline_time"] = time.time() - baseline_start
+        logger.debug(f"[{namespace}] Baseline disks: {sorted(baseline_disks)}")
+
     start_total = time.time()
     attached_volumes = []
     disk_phases: List[Dict[str, float]] = []   # per attached disk, for volume_phases
-
-    # Capture the baseline disk set before hotplug (for set-difference validation)
-    baseline_disks = set()
-    if not skip_validation and vm_ip and ssh_config:
-        baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
-        logger.debug(f"[{namespace}] Baseline disks: {sorted(baseline_disks)}")
 
     if parallel:
         # Parallel hotplug - create all PVCs and add all volumes concurrently
@@ -945,11 +950,23 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "api_attach_time": 0,
         "vm_boot_time": 0,
         "ssh_ready_time": 0,   # VMI Running -> guest accepts SSH
+        "baseline_time": 0,    # reading the guest's disks beforehand; not part of total_time
         "validation_time": 0,
         "total_time": 0,
         "success": False,
         "errors": []
     }
+
+    # Capture the baseline disk set before stopping (if not already provided). It waits
+    # on the guest's SSH, not on coldplug itself, so it is timed separately
+    # (baseline_time) and the total_time clock starts after it.
+    if not skip_validation and ssh_config and baseline_disks is None:
+        vm_ip = get_vm_ip(namespace, vm_name)
+        if vm_ip:
+            baseline_start = time.time()
+            baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
+            result["baseline_time"] = time.time() - baseline_start
+            logger.debug(f"[{namespace}] Baseline disks before coldplug: {sorted(baseline_disks)}")
 
     start_total = time.time()
     # Accepted addvolume requests as (pvc_name, volume_name). Exposed on the result
@@ -962,13 +979,6 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     def finish() -> Dict:
         result["total_time"] = time.time() - start_total
         return result
-
-    # Capture the baseline disk set before stopping (if not already provided)
-    if not skip_validation and ssh_config and baseline_disks is None:
-        vm_ip = get_vm_ip(namespace, vm_name)
-        if vm_ip:
-            baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
-            logger.debug(f"[{namespace}] Baseline disks before coldplug: {sorted(baseline_disks)}")
 
     # Remember the running VMI so we can tell the restarted one apart from it
     old_uid = get_vmi_uid(namespace, vm_name)
@@ -1392,9 +1402,10 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "total_disks_validated": sum(r.get("disks_validated", 0) for r in hotplug_results),
             "avg_api_attach_time": avg(hotplug_results, "api_attach_time"),
             "avg_volume_ready_time": avg(hotplug_results, "volume_ready_time"),
+            "avg_baseline_time": avg(hotplug_results, "baseline_time"),
             "avg_validation_time": avg(hotplug_results, "validation_time"),
             "avg_total_time": avg(hotplug_results, "total_time"),
-            **pct(hotplug_results, "api_attach_time", "volume_ready_time", "validation_time", "total_time"),
+            **pct(hotplug_results, "api_attach_time", "volume_ready_time", "baseline_time", "validation_time", "total_time"),
             "phases": phase_stats(hotplug_results),
         } if hotplug_results else None,
         "coldplug": {
@@ -1406,9 +1417,10 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "avg_api_attach_time": avg(coldplug_results, "api_attach_time"),
             "avg_vm_boot_time": avg(coldplug_results, "vm_boot_time"),
             "avg_ssh_ready_time": avg(coldplug_results, "ssh_ready_time"),
+            "avg_baseline_time": avg(coldplug_results, "baseline_time"),
             "avg_validation_time": avg(coldplug_results, "validation_time"),
             "avg_total_time": avg(coldplug_results, "total_time"),
-            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "validation_time", "total_time"),
+            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "baseline_time", "validation_time", "total_time"),
         } if coldplug_results else None,
         "unplug": {
             "count": len(unplug_results),
@@ -1469,6 +1481,7 @@ def print_summary(results: Dict, logger):
         print(f"  Disks Validated:   {hp['total_disks_validated']}")
         print(f"  Avg API Time:      {hp['avg_api_attach_time']:.2f}s")
         print(f"  Avg Volume Ready:  {hp['avg_volume_ready_time']:.2f}s")
+        print(f"  Avg Baseline:      {hp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {hp['avg_total_time']:.2f}s")
         print(f"  P50/P90/P95 API:   {fmt_pct(hp, 'api_attach_time')}")
         print(f"  P50/P90/P95 Ready: {fmt_pct(hp, 'volume_ready_time')}")
@@ -1488,6 +1501,7 @@ def print_summary(results: Dict, logger):
         print(f"  Avg API Time:      {cp['avg_api_attach_time']:.2f}s")
         print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s")
         print(f"  Avg SSH Ready:     {cp['avg_ssh_ready_time']:.2f}s (VMI Running -> guest accepts SSH)")
+        print(f"  Avg Baseline:      {cp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
         print(f"  P50/P90/P95 API:   {fmt_pct(cp, 'api_attach_time')}")
         print(f"  P50/P90/P95 Boot:  {fmt_pct(cp, 'vm_boot_time')}")

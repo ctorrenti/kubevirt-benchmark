@@ -350,5 +350,52 @@ class GuestValidationTests(unittest.TestCase):
             self.assertIsNone(disk_ops.wait_for_ssh("ip", {}, 10))
 
 
+class BaselineTimingTests(unittest.TestCase):
+    """A slow baseline read (waiting on the guest's SSH) is reported on its own, not in total_time."""
+    SSH = GuestValidationTests.SSH
+
+    def run_op(self, op, baseline_cost=25):
+        c = FakeCluster()
+
+        def slow_baseline(vm_ip, ssh_config, logger=None, settle_timeout=60):
+            c.sleep(baseline_cost)                      # time passes on the shared fake clock
+            return {"vda"}
+
+        def guest(vm_ip, ssh_config):
+            return {"vda", "sda", "sdb", "sdc", "sdd"}
+
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(disk_ops, "run_cmd", c.run_cmd))
+            st.enter_context(mock.patch.object(disk_ops, "create_pvc", return_value=True))
+            st.enter_context(mock.patch.object(disk_ops.time, "time", c.time))
+            st.enter_context(mock.patch.object(disk_ops.time, "sleep", c.sleep))
+            st.enter_context(mock.patch.object(disk_ops, "get_vm_ip", return_value="10.0.0.9"))
+            st.enter_context(mock.patch.object(disk_ops, "wait_for_vm_ip", return_value="10.0.0.9"))
+            st.enter_context(mock.patch.object(disk_ops, "get_baseline_disks", slow_baseline))
+            st.enter_context(mock.patch.object(disk_ops, "get_disk_devices", guest))
+            if op == "coldplug":
+                return disk_ops.coldplug_disks(NS, VM, 4, "1Gi", "sc", self.SSH, False, 60, LOG, parallel=True)
+            return disk_ops.hotplug_disks(NS, VM, 4, "1Gi", "sc", "10.0.0.9", self.SSH, False, 60, LOG, parallel=True)
+
+    def test_baseline_is_timed_separately_and_excluded_from_total(self):
+        for op in ("hotplug", "coldplug"):
+            with self.subTest(op=op):
+                r = self.run_op(op, baseline_cost=25)
+                self.assertGreaterEqual(r["baseline_time"], 25)
+                # total_time must not contain the 25s baseline: compare with a zero-cost baseline run
+                fast = self.run_op(op, baseline_cost=0)
+                self.assertAlmostEqual(r["total_time"], fast["total_time"], delta=3)
+                self.assertEqual(fast["baseline_time"], 0)
+
+    def test_baseline_time_is_aggregated(self):
+        rows = [{"namespace": "n", "operation": op, "success": True, "disks_attached": 1, "disks_validated": 1,
+                 "api_attach_time": 1, "volume_ready_time": 1, "vm_boot_time": 1, "validation_time": 1,
+                 "total_time": 9, "baseline_time": b} for op in ("hotplug", "coldplug") for b in (4, 6)]
+        agg = disk_ops.aggregate_results(rows, {})
+        for op in ("hotplug", "coldplug"):
+            self.assertEqual(agg[op]["avg_baseline_time"], 5)
+            self.assertEqual(agg[op]["p50_baseline_time"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

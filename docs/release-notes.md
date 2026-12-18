@@ -22,6 +22,10 @@
   phase). Per-phase timings are saved as `volume_phases` and summarised as
   `phases`. A disk that never reaches `Ready` is no longer counted as attached.
   The VMI is polled once per second with one `kubectl` call per VM, not one per disk.
+- **disk-ops `total_time` no longer includes the baseline disk read.** Reading the
+  guest's disks before a hotplug or coldplug waits on the guest's SSH, so a freshly
+  booted VM inflated Total. It is now recorded as `baseline_time` and the Total clock
+  starts after it. Totals from earlier runs include that wait and are higher.
 - **Failed FIO runs are no longer reported as successful.** A VM now fails
   when FIO exits nonzero, any FIO job reports a nonzero `error`, or the output
   has no jobs. The guest templates record the FIO exit status in

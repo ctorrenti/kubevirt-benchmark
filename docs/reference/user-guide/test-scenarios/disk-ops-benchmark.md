@@ -123,8 +123,9 @@ password-based (`--vm-user` / `--vm-password`).
 | `api_attach_time` | Time for `virtctl addvolume` API call |
 | `volume_ready_time` | Time until the VMI reports every new disk ready (volumeStatus phase `Ready`, or a target device when there is no phase). Polled once per second, one `kubectl` call per VM per poll |
 | `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `addvolume` request until the VM's slowest disk first reached it. `listed` is when the disk first appeared in the VMI status, which is what `volume_ready_time` measured in earlier versions. Summarised across VMs as `phases` (avg, p50, p90, p95) in the results, console and dashboard. Resolution is the 1s poll interval |
+| `baseline_time` | Time spent reading the guest's disks before the hotplug (it waits on the guest's SSH). Not included in `total_time` |
 | `validation_time` | Time to verify disk in VM via SSH |
-| `total_time` | End-to-end hotplug time |
+| `total_time` | End-to-end hotplug time, starting after the baseline read |
 
 ### Coldplug Metrics
 
@@ -133,8 +134,9 @@ password-based (`--vm-user` / `--vm-password`).
 | `api_attach_time` | Time to attach disk to stopped VM |
 | `vm_boot_time` | Time for VM to boot with new disk |
 | `ssh_ready_time` | Time from the VMI reaching Running until the guest accepts SSH |
+| `baseline_time` | Time spent reading the guest's disks before the VM is stopped (it waits on the guest's SSH). Not included in `total_time` |
 | `validation_time` | Time to verify disk in VM via SSH |
-| `total_time` | End-to-end coldplug time |
+| `total_time` | End-to-end coldplug time, starting after the baseline read |
 
 ## Validation
 
