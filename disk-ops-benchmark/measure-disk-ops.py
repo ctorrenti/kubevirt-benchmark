@@ -37,6 +37,7 @@ DEFAULT_ATTACH_TIMEOUT = 300
 DEFAULT_VM_TIMEOUT = 600
 DEFAULT_VALIDATION_RETRIES = 3
 DEFAULT_VALIDATION_INTERVAL = 10
+DEFAULT_SSH_READY_TIMEOUT = 300
 DEFAULT_CLEANUP_TIMEOUT = 600
 # PVC name prefixes this benchmark creates (see hotplug_disks / coldplug_disks)
 DISK_PVC_PREFIXES = ('hotplug-disk-', 'coldplug-disk-')
@@ -105,6 +106,11 @@ Examples:
                         help='Seconds to wait between validation attempts '
                              f'(default: {DEFAULT_VALIDATION_INTERVAL}s)')
 
+    parser.add_argument('--ssh-ready-timeout', type=int, default=DEFAULT_SSH_READY_TIMEOUT,
+                        help='Coldplug: seconds to wait for the restarted guest to accept SSH before '
+                             f'checking its disks (default: {DEFAULT_SSH_READY_TIMEOUT}s). Not counted '
+                             'against --validation-retries')
+
     # Output settings
     parser.add_argument('--results-dir', type=str, default='results')
     parser.add_argument('--save-results', action='store_true')
@@ -137,6 +143,8 @@ Examples:
         parser.error('--validation-retries must be at least 1')
     if args.validation_interval < 0:
         parser.error('--validation-interval must not be negative')
+    if args.ssh_ready_timeout < 1:
+        parser.error('--ssh-ready-timeout must be at least 1')
     return args
 
 
@@ -554,10 +562,11 @@ def validate_disk_in_vm(vm_ip: str, expected_disks: int, ssh_config: Dict,
         return False, 0, time.time() - start
 
     new_disks = current - baseline
-    if logger:
-        logger.debug(f"Found disks {sorted(current)}, baseline {sorted(baseline)}, "
-                     f"{len(new_disks)} new {sorted(new_disks)} (expected {expected_disks})")
     success = len(new_disks) >= expected_disks
+    if logger:
+        log = logger.debug if success else logger.info    # show the evidence whenever disks are missing
+        log(f"{vm_ip}: guest disks {sorted(current)}, baseline {sorted(baseline)}, "
+            f"{len(new_disks)} new {sorted(new_disks)} (expected {expected_disks})")
     return success, len(new_disks), time.time() - start
 
 
@@ -727,6 +736,22 @@ def wait_for_vmi_disks(namespace: str, vm_name: str, pvc_names: List[str],
                           for pvc in pvc_names})
         if not problems or time.time() >= deadline:
             return [p for p in pvc_names if p not in problems], problems
+        time.sleep(poll_interval)
+
+
+def wait_for_ssh(vm_ip: str, ssh_config: Dict, timeout: int, poll_interval: float = 3) -> Optional[float]:
+    """
+    Wait until the guest answers over SSH (a freshly booted VM is unreachable for a while).
+
+    Returns the seconds it took, or None if it never answered within `timeout`.
+    This is kept apart from the disk-check retries so a slow boot does not use them up.
+    """
+    start = time.time()
+    while True:
+        if get_disk_devices(vm_ip, ssh_config) is not None:
+            return time.time() - start
+        if time.time() - start >= timeout:
+            return None
         time.sleep(poll_interval)
 
 
@@ -907,7 +932,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                    attach_timeout: int, logger, baseline_disks: Optional[set] = None,
                    parallel: bool = False,
                    validation_retries: int = DEFAULT_VALIDATION_RETRIES,
-                   validation_interval: int = DEFAULT_VALIDATION_INTERVAL) -> Dict:
+                   validation_interval: int = DEFAULT_VALIDATION_INTERVAL,
+                   ssh_ready_timeout: int = DEFAULT_SSH_READY_TIMEOUT) -> Dict:
     """Perform coldplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -918,6 +944,7 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "disks_validated": 0,
         "api_attach_time": 0,
         "vm_boot_time": 0,
+        "ssh_ready_time": 0,   # VMI Running -> guest accepts SSH
         "validation_time": 0,
         "total_time": 0,
         "success": False,
@@ -1045,6 +1072,7 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     if not success:
         result["errors"].append("Failed to start VM")
         return finish()
+    running_at = time.time()
 
     # Confirm the new VMI carries the same volume/disk pairs and reports each ready.
     # This is independent of --skip-validation (which only skips the guest SSH check).
@@ -1058,19 +1086,22 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     # Validate inside VM (retry to allow disks to appear); separate from the VMI check
     if not skip_validation and ssh_config and result["disks_attached"] > 0:
         vm_ip = wait_for_vm_ip(namespace, vm_name, timeout=120, logger=logger)
-        if vm_ip:
-            logger.info(f"[{namespace}] Waiting for VM to be ready for validation...")
-            time.sleep(10)
-            success, disk_count, val_time = validate_with_retries(
-                namespace, vm_ip, result["disks_attached"], ssh_config,
-                baseline_disks, validation_retries, validation_interval, logger
-            )
-            result["validation_time"] += val_time
-            if success:
-                result["disks_validated"] = disk_count
-
-            if not success:
-                result["disks_validated"] = 0
+        if not vm_ip:
+            result["errors"].append("Validation skipped: VM has no IP address")
+        else:
+            logger.info(f"[{namespace}] Waiting for the guest to accept SSH (up to {ssh_ready_timeout}s)...")
+            ssh_wait = wait_for_ssh(vm_ip, ssh_config, ssh_ready_timeout)
+            if ssh_wait is None:
+                result["errors"].append(f"Guest did not accept SSH within {ssh_ready_timeout}s")
+            else:
+                result["ssh_ready_time"] = time.time() - running_at
+                logger.info(f"[{namespace}] Guest accepting SSH {result['ssh_ready_time']:.1f}s after Running")
+                success, disk_count, val_time = validate_with_retries(
+                    namespace, vm_ip, result["disks_attached"], ssh_config,
+                    baseline_disks, validation_retries, validation_interval, logger
+                )
+                result["validation_time"] += val_time
+                result["disks_validated"] = disk_count if success else 0
 
     result["success"] = (result["disks_attached"] == num_disks and
                          (skip_validation or result["disks_validated"] >= num_disks))
@@ -1294,7 +1325,8 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
             args.skip_validation, args.attach_timeout, logger,
             parallel=args.parallel_attach,
             validation_retries=args.validation_retries,
-            validation_interval=args.validation_interval
+            validation_interval=args.validation_interval,
+            ssh_ready_timeout=args.ssh_ready_timeout
         )
         results.append(result)
 
@@ -1373,6 +1405,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "total_disks_validated": sum(r.get("disks_validated", 0) for r in coldplug_results),
             "avg_api_attach_time": avg(coldplug_results, "api_attach_time"),
             "avg_vm_boot_time": avg(coldplug_results, "vm_boot_time"),
+            "avg_ssh_ready_time": avg(coldplug_results, "ssh_ready_time"),
             "avg_validation_time": avg(coldplug_results, "validation_time"),
             "avg_total_time": avg(coldplug_results, "total_time"),
             **pct(coldplug_results, "api_attach_time", "vm_boot_time", "validation_time", "total_time"),
@@ -1454,6 +1487,7 @@ def print_summary(results: Dict, logger):
         print(f"  Disks Validated:   {cp['total_disks_validated']}")
         print(f"  Avg API Time:      {cp['avg_api_attach_time']:.2f}s")
         print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s")
+        print(f"  Avg SSH Ready:     {cp['avg_ssh_ready_time']:.2f}s (VMI Running -> guest accepts SSH)")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
         print(f"  P50/P90/P95 API:   {fmt_pct(cp, 'api_attach_time')}")
         print(f"  P50/P90/P95 Boot:  {fmt_pct(cp, 'vm_boot_time')}")

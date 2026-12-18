@@ -3,6 +3,7 @@
 A small fake cluster drives run_cmd and a fake clock, so reconciliation delays are
 modelled without sleeping and every kubectl/virtctl call is recorded in order.
 """
+import contextlib
 import importlib.util
 import json
 import logging
@@ -282,6 +283,71 @@ class StopTests(unittest.TestCase):
             r = run_coldplug(c)
         self.assertFalse(r["success"])
         self.assertEqual(accepted(c), [])
+
+
+class GuestValidationTests(unittest.TestCase):
+    """The guest is unreachable for a while after boot; that must not use up disk-check retries."""
+    SSH = {"pod": "p", "pod_ns": "n", "user": "u", "password": "pw"}
+
+    def run_with_guest(self, unreachable_probes, visible_after_ssh=4, retries=2, ssh_timeout=300):
+        c = FakeCluster()
+        state = {"probes_after_start": 0}
+        base = {"vda", "vdb"}
+
+        def guest_disks(vm_ip, ssh_config):
+            if not any(e.startswith("start:") for e in c.events):
+                return set(base)                                # before the restart
+            state["probes_after_start"] += 1
+            if state["probes_after_start"] <= unreachable_probes:
+                return None                                     # unreachable / refused
+            return base | {f"sd{chr(ord('a') + i)}" for i in range(visible_after_ssh)}
+
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(disk_ops, "run_cmd", c.run_cmd))
+            st.enter_context(mock.patch.object(disk_ops, "create_pvc", return_value=True))
+            st.enter_context(mock.patch.object(disk_ops.time, "time", c.time))
+            st.enter_context(mock.patch.object(disk_ops.time, "sleep", c.sleep))
+            st.enter_context(mock.patch.object(disk_ops, "get_vm_ip", return_value="10.0.0.9"))
+            st.enter_context(mock.patch.object(disk_ops, "wait_for_vm_ip", return_value="10.0.0.9"))
+            st.enter_context(mock.patch.object(disk_ops, "get_disk_devices", guest_disks))
+            result = disk_ops.coldplug_disks(
+                NS, VM, 4, "1Gi", "sc", self.SSH, False, 60, LOG, parallel=True,
+                validation_retries=retries, validation_interval=10, ssh_ready_timeout=ssh_timeout)
+        return result
+
+    def test_slow_guest_boot_does_not_consume_disk_check_retries(self):
+        # 6 unreachable probes would exhaust --validation-retries 2 if they counted
+        r = self.run_with_guest(unreachable_probes=6, retries=2)
+        self.assertTrue(r["success"], r["errors"])
+        self.assertEqual((r["disks_attached"], r["disks_validated"]), (4, 4))
+        self.assertGreater(r["ssh_ready_time"], 0)
+
+    def test_guest_that_never_accepts_ssh_fails_with_a_clear_error(self):
+        r = self.run_with_guest(unreachable_probes=10_000, ssh_timeout=20)
+        self.assertFalse(r["success"])
+        self.assertEqual(r["disks_validated"], 0)
+        self.assertTrue(any("did not accept SSH within 20s" in e for e in r["errors"]), r["errors"])
+
+    def test_missing_disks_after_ssh_is_up_logs_what_the_guest_sees(self):
+        with self.assertLogs(LOG, level="INFO") as logs:
+            r = self.run_with_guest(unreachable_probes=1, visible_after_ssh=1, retries=2)
+        self.assertFalse(r["success"])
+        text = "\n".join(logs.output)
+        self.assertIn("guest disks", text)
+        self.assertIn("baseline", text)
+        self.assertIn("1 new", text)
+
+    def test_wait_for_ssh_returns_elapsed_or_none(self):
+        clock = FakeCluster()
+        probes = iter([None, None, set(), {"vda"}])
+        with mock.patch.object(disk_ops, "get_disk_devices", lambda *a: next(probes)), \
+                mock.patch.object(disk_ops.time, "time", clock.time), \
+                mock.patch.object(disk_ops.time, "sleep", clock.sleep):
+            self.assertAlmostEqual(disk_ops.wait_for_ssh("ip", {}, 60), 6, delta=1)   # 2 misses x 3s
+        with mock.patch.object(disk_ops, "get_disk_devices", lambda *a: None), \
+                mock.patch.object(disk_ops.time, "time", clock.time), \
+                mock.patch.object(disk_ops.time, "sleep", clock.sleep):
+            self.assertIsNone(disk_ops.wait_for_ssh("ip", {}, 10))
 
 
 if __name__ == "__main__":

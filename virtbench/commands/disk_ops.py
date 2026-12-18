@@ -43,6 +43,9 @@ console = Console()
               help='Attempts to see the new disks inside the VM before failing')
 @click.option('--validation-interval', default=10, type=click.IntRange(min=0), show_default=True,
               help='Seconds to wait between validation attempts')
+@click.option('--ssh-ready-timeout', default=300, type=click.IntRange(min=1), show_default=True,
+              help='Coldplug: seconds to wait for the restarted guest to accept SSH before checking '
+                   'its disks (not counted against --validation-retries)')
 @click.option('--cleanup-only', is_flag=True,
               help='Only clean up a previous run in --start..--end (no tests); disks by default, '
                    'add --delete-vms to delete the namespaces too')
@@ -142,6 +145,7 @@ def disk_ops(ctx, **kwargs):
         'attach-timeout': kwargs['attach_timeout'],
         'vm-timeout': kwargs['vm_timeout'],
         'cleanup-timeout': kwargs['cleanup_timeout'],
+        'ssh-ready-timeout': kwargs['ssh_ready_timeout'],
         'validation-retries': kwargs['validation_retries'],
         'validation-interval': kwargs['validation_interval'],
         'results-dir': kwargs['results_dir'],

@@ -99,6 +99,7 @@ password-based (`--vm-user` / `--vm-password`).
 | `--skip-validation` | `false` | Skip in-VM validation |
 | `--validation-retries` | `3` | Attempts to see the new disks inside the VM before failing |
 | `--validation-interval` | `10` | Seconds to wait between validation attempts |
+| `--ssh-ready-timeout` | `300` | Coldplug: seconds to wait for the restarted guest to accept SSH before its disks are checked. Not counted against `--validation-retries` |
 
 ### Output Settings
 
@@ -131,6 +132,7 @@ password-based (`--vm-user` / `--vm-password`).
 |--------|-------------|
 | `api_attach_time` | Time to attach disk to stopped VM |
 | `vm_boot_time` | Time for VM to boot with new disk |
+| `ssh_ready_time` | Time from the VMI reaching Running until the guest accepts SSH |
 | `validation_time` | Time to verify disk in VM via SSH |
 | `total_time` | End-to-end coldplug time |
 
