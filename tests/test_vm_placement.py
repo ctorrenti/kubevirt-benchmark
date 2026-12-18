@@ -228,32 +228,59 @@ class TemplateInfoTest(unittest.TestCase):
 
 
 class VcpuTest(unittest.TestCase):
-    def test_sets_cores_and_request_keeps_memory(self):
-        content = rendered_template()
-        domain = yaml.safe_load(set_vm_cpus(content, 2))["spec"]["template"]["spec"]["domain"]
-        self.assertEqual(domain["cpu"], {"cores": 2})
-        self.assertEqual(domain["resources"]["requests"]["cpu"], "2")
-        self.assertEqual(domain["memory"], yaml.safe_load(content)["spec"]["template"]["spec"]["domain"]["memory"])
+    @staticmethod
+    def domain(vm_yaml):
+        return yaml.safe_load(vm_yaml)["spec"]["template"]["spec"]["domain"]
 
-    def test_separate_request(self):
-        domain = yaml.safe_load(set_vm_cpus(rendered_template(), 2, "1"))["spec"]["template"]["spec"]["domain"]
-        self.assertEqual(domain["resources"]["requests"]["cpu"], "1")
+    def test_cores_override_leaves_request_and_memory_alone(self):
+        content = rendered_template()
+        before = self.domain(content)
+        after = self.domain(set_vm_cpus(content, 2))
+        self.assertEqual(after["cpu"], {"cores": 2})
+        self.assertEqual(after["resources"]["requests"], before["resources"]["requests"])
+        self.assertEqual(after["memory"], before["memory"])
+
+    def test_request_override_leaves_cores_alone(self):
+        content = rendered_template()
+        before = self.domain(content)
+        after = self.domain(set_vm_cpus(content, None, "500m"))
+        self.assertEqual(after["resources"]["requests"]["cpu"], "500m")
+        self.assertEqual(after["cpu"], before["cpu"])
+
+    def test_both_overrides(self):
+        d = self.domain(set_vm_cpus(rendered_template(), 2, "1"))
+        self.assertEqual((d["cpu"]["cores"], d["resources"]["requests"]["cpu"]), (2, "1"))
+
+    def test_nothing_requested_returns_template_untouched(self):
+        content = rendered_template()
+        self.assertEqual(set_vm_cpus(content), content)
+        self.assertEqual(set_vm_cpus(content, None, None), content)
+
+    def test_fractional_template_request_is_kept_when_only_cores_set(self):
+        vm = ("kind: VirtualMachine\nspec:\n  template:\n    spec:\n      domain:\n"
+              "        cpu: {cores: 4}\n        resources: {requests: {cpu: 400m}}\n")
+        d = self.domain(set_vm_cpus(vm, 8))
+        self.assertEqual((d["cpu"]["cores"], d["resources"]["requests"]["cpu"]), (8, "400m"))
 
     def test_limits_kept_consistent_and_sockets_removed(self):
         vm = ("kind: VirtualMachine\nspec:\n  template:\n    spec:\n      domain:\n"
               "        cpu: {sockets: 2, cores: 2, dedicatedCpuPlacement: true}\n"
               "        resources: {requests: {cpu: '4'}, limits: {cpu: '4'}}\n")
-        domain = yaml.safe_load(set_vm_cpus(vm, 8))["spec"]["template"]["spec"]["domain"]
+        domain = self.domain(set_vm_cpus(vm, 8))
         self.assertEqual(domain["cpu"], {"cores": 8, "dedicatedCpuPlacement": True})
         self.assertEqual(domain["resources"]["limits"]["cpu"], "8")
+        self.assertEqual(domain["resources"]["requests"]["cpu"], "4")      # not forced up
 
     def test_rejects_bad_input(self):
         with self.assertRaises(ValueError):
             set_vm_cpus(rendered_template(), 0)
         with self.assertRaises(ValueError):
-            set_vm_cpus("kind: List\n", 4)
+            set_vm_cpus(rendered_template(), None, "0")
         with self.assertRaises(ValueError):
-            set_vm_cpus("kind: VirtualMachine\nspec:\n  instancetype: {name: u1.large}\n", 4)
+            set_vm_cpus("kind: List\n", 4)
+        for args in ((4, None), (None, "1")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                set_vm_cpus("kind: VirtualMachine\nspec:\n  instancetype: {name: u1.large}\n", *args)
 
 
 class PinTest(unittest.TestCase):

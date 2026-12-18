@@ -42,7 +42,7 @@ virtbench fio -a run-all -s 1 -e 10 --storage-class YOUR-STORAGE-CLASS --vm-cpus
 virtbench fio -a run-all -s 1 -e 10 --storage-class YOUR-STORAGE-CLASS --vm-cpus 2 --vm-cpu-request 1
 ```
 
-`--vm-cpus` (default 4) sets `domain.cpu.cores` (1 socket, 1 thread) and the CPU request (default: equal to the vCPU count; set it separately with `--vm-cpu-request`). An existing CPU limit in the template is kept consistent. Templates that size the VM through `spec.instancetype` keep the instancetype's size; passing `--vm-cpus` or `--vm-cpu-request` with them is rejected, so choose a different instancetype instead.
+The VM's CPU size comes from your template. `--vm-cpus` and `--vm-cpu-request` override the template only when you pass them, and each changes only its own field: `--vm-cpus` sets `domain.cpu.cores` (1 socket, 1 thread) and leaves the CPU request alone, while `--vm-cpu-request` sets the request (for example `500m` or `2`) and leaves the vCPU count alone. The request does not follow the vCPU count, so a template that requests a fraction of a CPU stays that way. An existing CPU limit in the template is kept consistent. Templates that size the VM through `spec.instancetype` keep the instancetype's size; passing either flag with them is rejected, so choose a different instancetype instead.
 
 The vCPU count and CPU request of the **running** VMs are recorded as `vm_cpus` and `vm_cpu_request` in `summary_fio_benchmark.json` and shown in the dashboard. Results from before this change have no `vm_cpus` (those VMs had 2 vCPUs and a CPU request of 1).
 
@@ -147,8 +147,8 @@ virtbench fio --action cleanup -s 1 -e 10
 | `--vm-name` | `fio-vm` | VM resource name in each namespace |
 | `--vm-template` | `examples/vm-templates/fio-vm-template.yaml` | Path to VM template YAML |
 | `--concurrency`, `-c` | `20` | Max parallel threads for deploy/status/cleanup |
-| `--vm-cpus` | `4` | Guest vCPUs per FIO VM; the CPU request matches unless `--vm-cpu-request` is set. `spec.instancetype` templates keep their own size and reject this flag |
-| `--vm-cpu-request` | (= vCPUs) | CPU request per VM |
+| `--vm-cpus` | (template) | Override the template's guest vCPUs per FIO VM. Does not change the CPU request. `spec.instancetype` templates reject this flag |
+| `--vm-cpu-request` | (template) | Override the template's CPU request per VM, e.g. `500m` or `2`. `spec.instancetype` templates reject this flag |
 | `--node-selector` | (none) | Label selector (`key` or `key=value`, comma-separated) choosing candidate nodes |
 | `--exclude-node-label` | `virtbench.io/no-fio` | Node label (`key` or `key=value`) marking nodes FIO VMs must not use; `""` disables |
 | `--exclude-nodes` | (none) | Comma-separated node names to keep FIO VMs off |

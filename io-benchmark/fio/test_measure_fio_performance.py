@@ -1,3 +1,6 @@
+import contextlib
+import io
+import os
 import importlib.util
 import pathlib
 import tempfile
@@ -203,6 +206,46 @@ class CompletionTests(unittest.TestCase):
         with mock.patch.object(fio.sys, "argv", ["fio", "-s", "1", "-e", "1", "-a", "gather-results", "--fio-timeout", "0"]), \
                 self.assertRaises(SystemExit):
             fio.parse_args()
+
+
+class VmCpuOverrideTests(unittest.TestCase):
+    """The template's CPU settings are honored; flags override only what they name."""
+    TEMPLATE = (
+        "apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm\nspec:\n"
+        "  template:\n    spec:\n      domain:\n        cpu: {cores: 4}\n"
+        "        resources: {requests: {cpu: 500m, memory: 2Gi}}\n"
+    )
+
+    def manifest(self, vm_cpus=None, vm_cpu_request=None):
+        import yaml
+        args = SimpleNamespace(vm_template="", vm_name="vm", storage_class="sc",
+                               vm_cpus=vm_cpus, vm_cpu_request=vm_cpu_request)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(self.TEMPLATE)
+        self.addCleanup(os.unlink, f.name)
+        args.vm_template = f.name
+        with mock.patch.object(fio, "build_placement_plan", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            manifests, _ = fio.prepare_deployment(args, ["ns-1"], SynchronizedStartTests.config, "pw", mock.Mock())
+        domain = yaml.safe_load(manifests["ns-1"])["spec"]["template"]["spec"]["domain"]
+        return domain, out.getvalue()
+
+    def test_no_flags_keeps_template(self):
+        domain, out = self.manifest()
+        self.assertEqual(domain["cpu"], {"cores": 4})
+        self.assertEqual(domain["resources"]["requests"]["cpu"], "500m")
+        self.assertIn("from template", out)
+
+    def test_vm_cpus_only_changes_cores(self):
+        domain, out = self.manifest(vm_cpus=2)
+        self.assertEqual(domain["cpu"], {"cores": 2})
+        self.assertEqual(domain["resources"]["requests"]["cpu"], "500m")
+        self.assertIn("vCPUs overridden", out)
+
+    def test_request_only_changes_request(self):
+        domain, _ = self.manifest(vm_cpu_request="250m")
+        self.assertEqual(domain["cpu"], {"cores": 4})
+        self.assertEqual(domain["resources"]["requests"]["cpu"], "250m")
 
 
 class SynchronizedStartTests(unittest.TestCase):

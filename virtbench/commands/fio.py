@@ -26,10 +26,11 @@ console = Console()
 @click.option('--namespace-prefix', default='fio-benchmark', help='Namespace prefix')
 @click.option('--concurrency', '-c', default=20, type=int, help='Max parallel threads')
 @click.option('--vm-cpus', default=None, type=click.IntRange(min=1),
-              help='Guest vCPUs per FIO VM, also used as the CPU request (default: 4; '
-                   'instancetype templates keep their own size)')
+              help="Override the template's guest vCPUs per FIO VM (default: keep the template's; "
+                   "does not change the CPU request)")
 @click.option('--vm-cpu-request', default=None,
-              help='CPU request per VM (default: equal to the vCPU count)')
+              help="Override the template's CPU request per VM, e.g. 500m or 2 "
+                   "(default: keep the template's)")
 @click.option('--node-selector', default='',
               help='Label selector (key or key=value, comma-separated) choosing candidate nodes')
 @click.option('--exclude-nodes', default='',

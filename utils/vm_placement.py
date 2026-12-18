@@ -465,44 +465,61 @@ def _dump(docs: List) -> str:
     return yaml.dump_all(docs, Dumper=_LiteralDumper, sort_keys=False, default_flow_style=False)
 
 
-def set_vm_cpus(vm_yaml: str, cores: int, cpu_request: Optional[str] = None) -> str:
+def set_vm_cpus(vm_yaml: str, cores: Optional[int] = None,
+                cpu_request: Optional[str] = None) -> str:
     """
-    Return the manifest with every VirtualMachine given `cores` guest vCPUs
-    (domain.cpu.cores, 1 socket / 1 thread) and a CPU request of `cpu_request`
-    (default: equal to cores). Existing CPU limits are kept consistent.
-    Memory is left unchanged.
+    Return the manifest with the CPU settings the caller asks to override.
+
+    Each argument overrides only its own field and anything left as None keeps the
+    template's value:
+      cores        -> domain.cpu.cores (1 socket / 1 thread)
+      cpu_request  -> domain.resources.requests.cpu (e.g. "500m", "2")
+    The request does NOT follow `cores`: a template that requests less than a whole
+    CPU per vCPU keeps doing so unless a request is given. An existing CPU limit is
+    kept consistent (never below the request, at least the vCPU count). Memory is
+    never changed. With nothing to override the manifest is returned unchanged.
 
     Raises ValueError for invalid values, manifests without a VirtualMachine,
     or VMs that use an instancetype (KubeVirt rejects domain.cpu there).
     """
-    if cores is None or int(cores) < 1:
+    if cores is not None and int(cores) < 1:
         raise ValueError("--vm-cpus must be at least 1")
-    request = str(cpu_request) if cpu_request is not None else str(cores)
-    if parse_quantity(request) <= 0:
+    if cpu_request is not None and parse_quantity(str(cpu_request)) <= 0:
         raise ValueError("--vm-cpu-request must be greater than 0")
+    if cores is None and cpu_request is None:
+        return vm_yaml
     docs, vms = _vm_docs(vm_yaml)
     if not vms:
         raise ValueError("VM template contains no 'kind: VirtualMachine' document")
     for vm in vms:
         if (vm.get('spec', {}) or {}).get('instancetype'):
             raise ValueError("VM template uses spec.instancetype, which sets the CPU count; "
-                             "--vm-cpus cannot be used with it (choose a different instancetype instead)")
+                             "--vm-cpus/--vm-cpu-request cannot be used with it "
+                             "(choose a different instancetype instead)")
         domain = _pod_template(vm).setdefault('domain', {})
         cpu = domain.get('cpu') or {}
-        cpu['cores'] = int(cores)
-        cpu.pop('sockets', None)
-        cpu.pop('threads', None)
-        domain['cpu'] = cpu
         resources = domain.get('resources') or {}
         requests = resources.get('requests') or {}
-        requests['cpu'] = request
-        resources['requests'] = requests
         limits = resources.get('limits') or {}
+
+        if cores is not None:
+            cpu['cores'] = int(cores)
+            cpu.pop('sockets', None)
+            cpu.pop('threads', None)
+            domain['cpu'] = cpu
+        if cpu_request is not None:
+            requests['cpu'] = str(cpu_request)
+            resources['requests'] = requests
+            domain['resources'] = resources
         if 'cpu' in limits:
-            # Keep an existing limit consistent: never below the request, and
-            # equal to the vCPU count (as dedicated-CPU VMs require).
-            limits['cpu'] = request if parse_quantity(request) > int(cores) else str(cores)
-        domain['resources'] = resources
+            # Keep an existing limit consistent: never below the request, and at
+            # least the vCPU count (as dedicated-CPU VMs require).
+            vcpus = int(cpu.get('cores', 1) or 1) * int(cpu.get('sockets', 1) or 1) * \
+                int(cpu.get('threads', 1) or 1)
+            req = requests.get('cpu')
+            limits['cpu'] = str(req) if req is not None and parse_quantity(str(req)) > vcpus else str(vcpus)
+            resources['limits'] = limits
+            domain['resources'] = resources
     return _dump(docs)
 
 

@@ -65,7 +65,6 @@ DEFAULT_FIO_IODEPTH = 64
 DEFAULT_FIO_NUMJOBS = 4
 DEFAULT_FIO_SIZE = '10G'
 DEFAULT_PLACEMENT_TIMEOUT = 600
-DEFAULT_VM_CPUS = 4
 
 
 def parse_args():
@@ -119,12 +118,12 @@ Examples:
     parser.add_argument('--namespace-prefix', type=str, default=DEFAULT_NAMESPACE_PREFIX)
     parser.add_argument('--concurrency', type=int, default=DEFAULT_CONCURRENCY)
     parser.add_argument('--vm-cpus', type=positive_int, default=None,
-                        help=f'Guest vCPUs per FIO VM (sets cores, 1 socket/1 thread, and the CPU '
-                             f'request). Default: {DEFAULT_VM_CPUS}. Templates that use spec.instancetype '
-                             f'keep their own size unless --vm-cpus is given, which is then rejected.')
+                        help='Override the template\'s guest vCPUs per FIO VM (sets cores, 1 socket/1 thread). '
+                             'Default: keep the template\'s value. The CPU request is not changed by this '
+                             'flag. Rejected for spec.instancetype templates.')
     parser.add_argument('--vm-cpu-request', type=str, default=None,
-                        help='CPU request per VM (default: equal to the vCPU count), '
-                             'e.g. "1" to reproduce the older 2-vCPU/1-CPU-request setup')
+                        help='Override the template\'s CPU request per VM, e.g. "500m" or "2". '
+                             'Default: keep the template\'s value. Rejected for spec.instancetype templates.')
 
     # Placement
     parser.add_argument('--node-selector', type=str, default='',
@@ -768,7 +767,7 @@ class DeploymentError(Exception):
 
 def prepare_deployment(args, namespaces, fio_config, vm_password, logger) -> Tuple[Dict[str, str], Optional[Dict]]:
     """
-    Render the manifest, apply the vCPU override, plan placement and run the
+    Render the manifest, apply any explicit vCPU/CPU-request override, plan placement and run the
     capacity/topology checks -- all before anything is created on the cluster.
 
     Returns (manifests per namespace, plan or None). Raises DeploymentError.
@@ -779,23 +778,20 @@ def prepare_deployment(args, namespaces, fio_config, vm_password, logger) -> Tup
     vm_yaml = prepare_vm_yaml(template_path, args.vm_name, args.storage_class,
                               fio_config, vm_password, logger)
     try:
+        # The template's CPU settings are honored; only flags that were given override them
+        if args.vm_cpus is not None or args.vm_cpu_request is not None:
+            vm_yaml = set_vm_cpus(vm_yaml, args.vm_cpus, args.vm_cpu_request)
         info = get_vm_template_info(vm_yaml)
-        cpus = args.vm_cpus
-        if cpus is None and not info['instancetype']:
-            cpus = DEFAULT_VM_CPUS
-        if cpus is not None:
-            vm_yaml = set_vm_cpus(vm_yaml, cpus, args.vm_cpu_request)
-            info = get_vm_template_info(vm_yaml)
-        elif args.vm_cpu_request is not None:
-            raise ValueError("--vm-cpu-request cannot be used with an instancetype template")
     except ValueError as e:
         raise DeploymentError(str(e))
 
     if info['instancetype']:
         print(f"VM size: from instancetype {info['instancetype']}")
     else:
-        print(f"VM size: {info['vcpus'] or 'default'} vCPU, CPU request {info['cpu_request']:g}"
-              f"{' (from --vm-cpus)' if args.vm_cpus is not None else ' (default)'}")
+        overridden = [name for name, value in (("vCPUs", args.vm_cpus),
+                                               ("CPU request", args.vm_cpu_request)) if value is not None]
+        source = f"{' and '.join(overridden)} overridden by flags" if overridden else "from template"
+        print(f"VM size: {info['vcpus'] or 'default'} vCPU, CPU request {info['cpu_request']:g} ({source})")
 
     plan = build_placement_plan(args, namespaces, info, logger)
     manifests = {
