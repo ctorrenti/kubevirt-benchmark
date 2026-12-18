@@ -418,16 +418,79 @@ def remove_volume(namespace: str, vm_name: str, pvc_name: str) -> Tuple[bool, fl
     return rc == 0, elapsed
 
 
-def wait_for_volume_attached(namespace: str, vm_name: str, pvc_name: str, timeout: int = 300) -> Tuple[bool, float]:
-    """Wait for volume to appear in VMI status. Returns (success, time_taken)."""
-    start = time.time()
-    while time.time() - start < timeout:
-        cmd = f"kubectl get vmi {vm_name} -n {namespace} -o jsonpath='{{.status.volumeStatus[*].name}}'"
+DEFAULT_VOLUME_POLL_INTERVAL = 1.0
+
+
+def parse_volume_status(out: str) -> Dict[str, Dict[str, str]]:
+    """Parse 'name|phase|target' lines (see wait_for_volumes_ready) into {name: entry}."""
+    entries: Dict[str, Dict[str, str]] = {}
+    for line in out.splitlines():
+        parts = line.split('|')
+        if len(parts) >= 3 and parts[0]:
+            entries[parts[0]] = {'phase': parts[1], 'target': parts[2]}
+    return entries
+
+
+def wait_for_volumes_ready(namespace: str, vm_name: str, requested_at: Dict[str, float],
+                           timeout: int, poll_interval: float = DEFAULT_VOLUME_POLL_INTERVAL
+                           ) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]], Dict[str, str]]:
+    """
+    Wait until the VMI reports every disk ready, with ONE kubectl call per poll for
+    all of the VM's disks (not one per disk).
+
+    `requested_at` maps pvc name -> time.time() when its addvolume request was issued;
+    every time below is seconds since that moment. A disk is ready when its
+    volumeStatus phase is 'Ready' (or, with no phase, it has a target device).
+
+    Returns (ready, phases, not_ready):
+      ready     pvc -> seconds until the disk was ready
+      phases    pvc -> {phase: seconds until that phase was first seen}; 'listed' is when the
+                disk first appeared in volumeStatus (the older "ready" signal)
+      not_ready pvc -> why it was still not ready at the timeout
+    Phase times have the resolution of the poll interval.
+    """
+    cmd = (f"kubectl get vmi {vm_name} -n {namespace} -o "
+           "jsonpath='{range .status.volumeStatus[*]}{.name}{\"|\"}{.phase}{\"|\"}{.target}{\"\\n\"}{end}'")
+    ready: Dict[str, float] = {}
+    phases: Dict[str, Dict[str, float]] = {pvc: {} for pvc in requested_at}
+    reasons: Dict[str, str] = {pvc: "no volumeStatus entry" for pvc in requested_at}
+    if not requested_at:
+        return ready, phases, {}
+    deadline = time.time() + timeout
+    while True:
         rc, out, _ = run_cmd(cmd)
-        if rc == 0 and pvc_name in out:
-            return True, time.time() - start
-        time.sleep(2)
-    return False, time.time() - start
+        now = time.time()
+        if rc == 0:
+            entries = parse_volume_status(out)
+            for pvc, t0 in requested_at.items():
+                if pvc in ready:
+                    continue
+                entry = entries.get(pvc)
+                if entry is None:
+                    continue
+                seen = phases[pvc]
+                seen.setdefault('listed', now - t0)
+                if entry['phase']:
+                    seen.setdefault(entry['phase'], now - t0)
+                why = volume_status_problem(entry)
+                if why is None:
+                    ready[pvc] = now - t0
+                    seen.setdefault('Ready', now - t0)
+                else:
+                    reasons[pvc] = why
+        if len(ready) == len(requested_at) or now >= deadline:
+            break
+        time.sleep(poll_interval)
+    return ready, phases, {pvc: why for pvc, why in reasons.items() if pvc not in ready}
+
+
+def slowest_phase_times(per_disk: List[Dict[str, float]]) -> Dict[str, float]:
+    """Per phase, how long the VM's slowest disk took to reach it (seconds)."""
+    out: Dict[str, float] = {}
+    for phases in per_disk:
+        for phase, secs in phases.items():
+            out[phase] = max(out.get(phase, 0.0), secs)
+    return {phase: round(secs, 3) for phase, secs in out.items()}
 
 
 # Block devices that report TYPE=disk but are not attachable storage
@@ -709,6 +772,7 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "disks_validated": 0,
         "api_attach_time": 0,
         "volume_ready_time": 0,
+        "volume_phases": {},     # phase -> seconds until the VM's slowest disk first reached it
         "validation_time": 0,
         "total_time": 0,
         "success": False,
@@ -717,6 +781,7 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
     start_total = time.time()
     attached_volumes = []
+    disk_phases: List[Dict[str, float]] = []   # per attached disk, for volume_phases
 
     # Capture the baseline disk set before hotplug (for set-difference validation)
     baseline_disks = set()
@@ -766,21 +831,19 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                     result["errors"].append(f"Failed to add volume {info['volume_name']}: {err}")
         result["api_attach_time"] = time.time() - api_start
 
-        # Step 3: Wait for all volumes to be attached in parallel
-        def wait_volume_task(info):
-            return wait_for_volume_attached(namespace, vm_name, info["pvc_name"], attach_timeout), info
-
+        # Step 3: Wait for all volumes to be ready, polling the VMI once for all disks
         ready_start = time.time()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(pending_disks))) as executor:
-            wait_futures = [executor.submit(wait_volume_task, info) for info in pending_disks]
-            for future in concurrent.futures.as_completed(wait_futures):
-                (success, ready_time), info = future.result()
-                if success:
-                    result["disks_attached"] += 1
-                    attached_volumes.append((info["pvc_name"], info["volume_name"]))
-                else:
-                    result["errors"].append(f"Volume {info['volume_name']} not ready in time")
+        ready, phases, not_ready = wait_for_volumes_ready(
+            namespace, vm_name, {info["pvc_name"]: api_start for info in pending_disks}, attach_timeout)
         result["volume_ready_time"] = time.time() - ready_start
+        for info in pending_disks:
+            pvc = info["pvc_name"]
+            if pvc in ready:
+                result["disks_attached"] += 1
+                attached_volumes.append((pvc, info["volume_name"]))
+                disk_phases.append(phases[pvc])
+            else:
+                result["errors"].append(f"Volume {pvc} not ready in time: {not_ready.get(pvc, 'unknown')}")
     else:
         # Sequential hotplug - one disk at a time
         for i in range(num_disks):
@@ -794,6 +857,7 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                 continue
 
             # Add volume
+            requested_at = time.time()
             success, api_time, err = add_volume(namespace, vm_name, volume_name, pvc_name, logger)
             result["api_attach_time"] += api_time
 
@@ -801,15 +865,18 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                 result["errors"].append(f"Failed to add volume {volume_name}: {err}")
                 continue
 
-            # Wait for volume to be attached
-            success, ready_time = wait_for_volume_attached(namespace, vm_name, pvc_name, attach_timeout)
-            result["volume_ready_time"] += ready_time
+            # Wait for the volume to be ready
+            wait_start = time.time()
+            ready, phases, not_ready = wait_for_volumes_ready(
+                namespace, vm_name, {pvc_name: requested_at}, attach_timeout)
+            result["volume_ready_time"] += time.time() - wait_start
 
-            if success:
+            if pvc_name in ready:
                 result["disks_attached"] += 1
                 attached_volumes.append((pvc_name, volume_name))
+                disk_phases.append(phases[pvc_name])
             else:
-                result["errors"].append(f"Volume {volume_name} not ready in time")
+                result["errors"].append(f"Volume {pvc_name} not ready in time: {not_ready.get(pvc_name, 'unknown')}")
 
     # Validate inside VM (retry to allow disks to appear)
     if not skip_validation and vm_ip and ssh_config and result["disks_attached"] > 0:
@@ -825,6 +892,7 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
             result["disks_validated"] = 0
             result["errors"].append(f"Validation failed: expected {result['disks_attached']}, found {disk_count}")
 
+    result["volume_phases"] = slowest_phase_times(disk_phases)
     result["total_time"] = time.time() - start_total
     result["success"] = (result["disks_attached"] == num_disks and
                          (skip_validation or result["disks_validated"] >= num_disks))
@@ -1264,6 +1332,19 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
                 out[f"p{p}_{key}"] = percentile(vals, p) or 0
         return out
 
+    def phase_stats(lst):
+        """Per volume phase: avg/p50/p90/p95 of the time to reach it, across VMs."""
+        by_phase: Dict[str, List[float]] = {}
+        for r in lst:
+            for phase, secs in (r.get("volume_phases") or {}).items():
+                by_phase.setdefault(phase, []).append(secs)
+        stats = {}
+        for phase, vals in by_phase.items():
+            stats[phase] = {"count": len(vals), "avg": round(sum(vals) / len(vals), 3),
+                            "p50": percentile(vals, 50), "p90": percentile(vals, 90),
+                            "p95": percentile(vals, 95)}
+        return dict(sorted(stats.items(), key=lambda kv: kv[1]["avg"]))
+
     summary = {
         "test_name": "Disk Operations Benchmark",
         "timestamp": datetime.now().isoformat(),
@@ -1282,6 +1363,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "avg_validation_time": avg(hotplug_results, "validation_time"),
             "avg_total_time": avg(hotplug_results, "total_time"),
             **pct(hotplug_results, "api_attach_time", "volume_ready_time", "validation_time", "total_time"),
+            "phases": phase_stats(hotplug_results),
         } if hotplug_results else None,
         "coldplug": {
             "count": len(coldplug_results),
@@ -1358,6 +1440,10 @@ def print_summary(results: Dict, logger):
         print(f"  P50/P90/P95 API:   {fmt_pct(hp, 'api_attach_time')}")
         print(f"  P50/P90/P95 Ready: {fmt_pct(hp, 'volume_ready_time')}")
         print(f"  P50/P90/P95 Total: {fmt_pct(hp, 'total_time')}")
+        if hp.get("phases"):
+            print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95):")
+            for phase, st in hp["phases"].items():
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s")
 
     if results.get("coldplug"):
         cp = results["coldplug"]

@@ -173,6 +173,18 @@ class DashboardTests(unittest.TestCase):
             (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
             self.assertNotIn("P50 / P90 / P95", self.dash.build_disk_ops_content(folder, "u"))
 
+    def test_disk_ops_phase_rows(self):
+        new = disk_ops.aggregate_results(
+            [{"namespace": "n1", "operation": "hotplug", "success": True, "disks_attached": 1,
+              "disks_validated": 1, "api_attach_time": 1, "volume_ready_time": 5, "validation_time": 1,
+              "total_time": 9, "volume_phases": {"AttachedToNode": 3.0, "Ready": 5.0}}], {})
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
+            html = self.dash.build_disk_ops_content(folder, "u")
+            self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95)", html)
+            self.assertIn("5.000 / 5.000 / 5.000 / 5.000 s", html)
+
 
 if __name__ == "__main__":
     unittest.main()

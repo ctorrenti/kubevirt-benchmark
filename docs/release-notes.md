@@ -16,6 +16,12 @@
   A template's own CPU settings are honored: `--vm-cpus` and `--vm-cpu-request`
   override only the field they name, and only when given (the request does not
   follow the vCPU count).
+- **disk-ops hotplug readiness is stricter and broken into phases.** `volume_ready_time`
+  now waits for the VMI to report each disk `Ready` (it used to stop when the disk
+  merely appeared in the VMI status; that earlier moment is kept as the `listed`
+  phase). Per-phase timings are saved as `volume_phases` and summarised as
+  `phases`. A disk that never reaches `Ready` is no longer counted as attached.
+  The VMI is polled once per second with one `kubectl` call per VM, not one per disk.
 - **Failed FIO runs are no longer reported as successful.** A VM now fails
   when FIO exits nonzero, any FIO job reports a nonzero `error`, or the output
   has no jobs. The guest templates record the FIO exit status in

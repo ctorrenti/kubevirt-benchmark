@@ -120,7 +120,8 @@ password-based (`--vm-user` / `--vm-password`).
 | Metric | Description |
 |--------|-------------|
 | `api_attach_time` | Time for `virtctl addvolume` API call |
-| `volume_ready_time` | Time for volume to appear in VMI status |
+| `volume_ready_time` | Time until the VMI reports every new disk ready (volumeStatus phase `Ready`, or a target device when there is no phase). Polled once per second, one `kubectl` call per VM per poll |
+| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `addvolume` request until the VM's slowest disk first reached it. `listed` is when the disk first appeared in the VMI status, which is what `volume_ready_time` measured in earlier versions. Summarised across VMs as `phases` (avg, p50, p90, p95) in the results, console and dashboard. Resolution is the 1s poll interval |
 | `validation_time` | Time to verify disk in VM via SSH |
 | `total_time` | End-to-end hotplug time |
 

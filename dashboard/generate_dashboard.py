@@ -1475,6 +1475,12 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         </div>
         """
 
+    hp_phase_rows = "".join(
+        f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
+        f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s</td></tr>"
+        for phase, st in (hotplug.get("phases") or {}).items()
+    ) if hotplug else ""
+
     hp_extra = f"""
     <tr><th>Disks Attached</th><td>{hotplug.get('total_disks_attached', 0)}</td></tr>
     <tr><th>Disks Validated</th><td>{hotplug.get('total_disks_validated', 0)}</td></tr>
@@ -1483,6 +1489,7 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Avg Validation</th><td>{hotplug.get('avg_validation_time', 0):.3f} s</td></tr>
     {pct_row('API Attach', hotplug, 'api_attach_time')}
     {pct_row('Volume Ready', hotplug, 'volume_ready_time')}
+    {hp_phase_rows}
     """ if hotplug else ""
 
     cp_extra = f"""
