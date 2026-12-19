@@ -189,7 +189,7 @@ class DashboardTests(unittest.TestCase):
         new = disk_ops.aggregate_results(
             [{"namespace": "n1", "operation": "coldplug", "success": True, "disks_attached": 1,
               "disks_accepted": 1, "disks_validated": 1, "api_attach_time": 1, "vm_boot_time": 30,
-              "volume_ready_time": 40, "validation_time": 1, "total_time": 90,
+              "volume_ready_time": 40, "ssh_ready_time": 21, "validation_time": 1, "total_time": 90,
               "volume_phases": {"MountedToPod": 35.0, "Ready": 40.0}}], {})
         with tempfile.TemporaryDirectory() as d:
             folder = pathlib.Path(d)
@@ -199,6 +199,11 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("Volume Ready P50 / P90 / P95", html)
             self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95)", html)
             self.assertIn("35.000 / 35.000 / 35.000 / 35.000 s", html)
+            self.assertIn("Avg SSH Ready", html)
+            self.assertIn("SSH Ready P50 / P90 / P95", html)
+            self.assertIn("21.000 / 21.000 / 21.000 s", html)
+            self.assertIn("Vol Ready", html)
+            self.assertIn("SSH Ready", html)
 
 
 if __name__ == "__main__":

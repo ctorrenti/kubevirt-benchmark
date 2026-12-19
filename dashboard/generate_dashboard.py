@@ -1503,11 +1503,13 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Avg API Attach</th><td>{coldplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg VM Boot</th><td>{coldplug.get('avg_vm_boot_time', 0):.3f} s</td></tr>
     <tr><th>Avg Volume Ready</th><td>{coldplug.get('avg_volume_ready_time', 0):.3f} s</td></tr>
+    <tr><th>Avg SSH Ready</th><td>{coldplug.get('avg_ssh_ready_time', 0):.3f} s</td></tr>
     <tr><th>Avg Baseline (not in Total)</th><td>{coldplug.get('avg_baseline_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{coldplug.get('avg_validation_time', 0):.3f} s</td></tr>
     {pct_row('API Attach', coldplug, 'api_attach_time')}
     {pct_row('VM Boot', coldplug, 'vm_boot_time')}
     {pct_row('Volume Ready', coldplug, 'volume_ready_time')}
+    {pct_row('SSH Ready', coldplug, 'ssh_ready_time')}
     {cp_phase_rows}
     """ if coldplug else ""
 
@@ -1595,9 +1597,10 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
             chart_vals_vm   = [r.get("api_attach_time", 0), r.get("volume_ready_time", 0), r.get("total_time", 0)]
             bar_colors_vm   = ["#3498db", "#9b59b6", "#2980b9"]
         elif op == "coldplug":
-            chart_labels_vm = ["API Attach", "VM Boot", "Total"]
-            chart_vals_vm   = [r.get("api_attach_time", 0), r.get("vm_boot_time", 0), r.get("total_time", 0)]
-            bar_colors_vm   = ["#2ecc71", "#f39c12", "#27ae60"]
+            chart_labels_vm = ["API Attach", "VM Boot", "Vol Ready", "SSH Ready", "Total"]
+            chart_vals_vm   = [r.get("api_attach_time", 0), r.get("vm_boot_time", 0),
+                               r.get("volume_ready_time", 0), r.get("ssh_ready_time", 0), r.get("total_time", 0)]
+            bar_colors_vm   = ["#2ecc71", "#f39c12", "#9b59b6", "#1abc9c", "#27ae60"]
         else:  # unplug
             chart_labels_vm = ["Total"]
             chart_vals_vm   = [r.get("total_time", 0)]

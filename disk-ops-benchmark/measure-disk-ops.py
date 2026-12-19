@@ -1478,8 +1478,8 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "avg_baseline_time": avg(coldplug_results, "baseline_time"),
             "avg_validation_time": avg(coldplug_results, "validation_time"),
             "avg_total_time": avg(coldplug_results, "total_time"),
-            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "volume_ready_time", "baseline_time",
-                  "validation_time", "total_time"),
+            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "volume_ready_time", "ssh_ready_time",
+                  "baseline_time", "validation_time", "total_time"),
             "phases": phase_stats(coldplug_results),
         } if coldplug_results else None,
         "unplug": {
