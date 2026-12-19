@@ -95,9 +95,12 @@ Examples:
     # Execution settings
     parser.add_argument('--concurrency', '-c', type=int, default=DEFAULT_CONCURRENCY)
     parser.add_argument('--attach-timeout', type=int, default=DEFAULT_ATTACH_TIMEOUT,
-                        help='Timeout for disk attach (default: 300s)')
+                        help='Per-VM wait for the new disks (default: 300s). Hotplug: each volume reaching Ready. '
+                             'Coldplug: disks appearing in the VM template, then in the restarted VMI. '
+                             'Raise it on slow storage')
     parser.add_argument('--vm-timeout', type=int, default=DEFAULT_VM_TIMEOUT,
-                        help='Timeout for created VMs to reach Running, incl. image import (default: 600s)')
+                        help='Timeout for created VMs to reach Running, incl. image import (default: 600s). '
+                             'Does not affect disk waits: see --attach-timeout')
     parser.add_argument('--skip-validation', action='store_true', help='Skip in-VM validation')
     parser.add_argument('--validation-retries', type=int, default=DEFAULT_VALIDATION_RETRIES,
                         help='Attempts to see the new disks inside the VM before failing '

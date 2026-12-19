@@ -95,7 +95,8 @@ password-based (`--vm-user` / `--vm-password`).
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--concurrency` | `10` | Max concurrent operations |
-| `--attach-timeout` | `300` | Disk attach timeout (seconds) |
+| `--attach-timeout` | `300` | Per-VM wait for the new disks (seconds). Hotplug: each volume reaching Ready. Coldplug: disks appearing in the VM template, then in the restarted VMI. A VM that exceeds it fails, so raise it on slow storage |
+| `--vm-timeout` | `600` | With `--create-vms`: seconds for created VMs to reach Running, including image import. Does not apply to disk waits (see `--attach-timeout`) |
 | `--skip-validation` | `false` | Skip in-VM validation |
 | `--validation-retries` | `3` | Attempts to see the new disks inside the VM before failing |
 | `--validation-interval` | `10` | Seconds to wait between validation attempts |

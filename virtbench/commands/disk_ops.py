@@ -34,9 +34,13 @@ console = Console()
 @click.option('--ssh-pod-ns', default='default', help='SSH helper pod namespace')
 @click.option('--create-vms', is_flag=True, help='Create VMs before testing')
 @click.option('--concurrency', '-c', default=10, type=int, help='Max concurrent operations')
-@click.option('--attach-timeout', default=300, type=int, help='Disk attach timeout (seconds)')
+@click.option('--attach-timeout', default=300, type=int, show_default=True,
+              help='Per-VM wait for the new disks, in seconds. Hotplug: each volume reaching Ready. '
+                   'Coldplug: disks appearing in the VM template, then in the restarted VMI. '
+                   'Raise it on slow storage, or VMs fail after this long')
 @click.option('--vm-timeout', default=600, type=int,
-              help='Timeout for created VMs to reach Running, incl. image import (seconds)')
+              help='Timeout for created VMs to reach Running, incl. image import (seconds). '
+                   'Does not affect disk waits: see --attach-timeout')
 @click.option('--test-unplug', is_flag=True, help='Also test disk removal')
 @click.option('--skip-validation', is_flag=True, help='Skip in-VM validation')
 @click.option('--validation-retries', default=3, type=click.IntRange(min=1), show_default=True,
