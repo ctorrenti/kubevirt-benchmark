@@ -125,7 +125,8 @@ class FakeCluster:
                 entry["phase"] = self.status_phase if ready else "AttachedToNode"
             status.append(entry)
         return {"metadata": {"uid": v["uid"]}, "spec": self._spec(v["pvcs"]),
-                "status": {"phase": "Running", "volumeStatus": status}}
+                "status": {"phase": "Running" if self.now >= v["started"] else "Scheduling",
+                           "volumeStatus": status}}
 
 
 def run_coldplug(cluster, num_disks=4, parallel=True, skip_validation=True, attach_timeout=60,
@@ -285,23 +286,70 @@ class StopTests(unittest.TestCase):
         self.assertEqual(accepted(c), [])
 
 
+class ColdplugVolumePhaseTests(unittest.TestCase):
+    """Volume Ready and the phases are timed from `virtctl start`, apart from Boot."""
+
+    def test_ready_is_measured_from_start_and_boot_is_separate(self):
+        r = run_coldplug(FakeCluster(ready_delay=15))
+        self.assertTrue(r["success"])
+        self.assertLess(r["vm_boot_time"], 5)                 # VMI Running about 1s after start
+        self.assertGreaterEqual(r["volume_ready_time"], 15)   # disks only Ready after 16s
+        self.assertLess(r["volume_ready_time"], 20)
+
+    def test_phases_are_recorded_since_start(self):
+        r = run_coldplug(FakeCluster(ready_delay=15))
+        ph = r["volume_phases"]
+        self.assertIn("AttachedToNode", ph)
+        self.assertIn("Ready", ph)
+        self.assertLess(ph["AttachedToNode"], ph["Ready"])
+        self.assertGreaterEqual(ph["Ready"], 15)
+
+    def test_disks_never_ready_are_reported_not_counted(self):
+        c = FakeCluster(ready_delay=10_000)
+        r = run_coldplug(c, attach_timeout=30)
+        self.assertFalse(r["success"])
+        self.assertEqual(r["disks_attached"], 0)
+        self.assertGreaterEqual(r["volume_ready_time"], 30)    # it did wait the full limit
+        self.assertNotIn("Ready", r["volume_phases"])
+
+    def test_one_final_check_not_a_second_full_wait(self):
+        # tracker waits attach_timeout for readiness; the confirmation must not wait again
+        c = FakeCluster(ready_delay=10_000)
+        run_coldplug(c, attach_timeout=30)
+        self.assertLess(c.now - 1000.0, 30 + 120)
+
+    def test_aggregation_has_coldplug_ready_and_phases(self):
+        res = {"namespace": "n", "operation": "coldplug", "success": True, "disks_attached": 4,
+               "disks_accepted": 4, "disks_validated": 4, "api_attach_time": 1, "vm_boot_time": 30,
+               "volume_ready_time": 40, "ssh_ready_time": 10, "baseline_time": 1,
+               "validation_time": 1, "total_time": 90,
+               "volume_phases": {"AttachedToNode": 2.0, "MountedToPod": 30.0, "Ready": 40.0}}
+        agg = disk_ops.aggregate_results([res, dict(res, namespace="m", volume_ready_time=60)], {})
+        cp = agg["coldplug"]
+        self.assertEqual(cp["avg_volume_ready_time"], 50)
+        self.assertEqual(cp["p95_volume_ready_time"], 60)
+        self.assertEqual(set(cp["phases"]), {"AttachedToNode", "MountedToPod", "Ready"})
+        self.assertEqual(cp["phases"]["Ready"]["count"], 2)
+
+
 class PowerTimeoutTests(unittest.TestCase):
     """--power-timeout reaches the stop and start waits (they used a fixed 300s)."""
 
     def run_with(self, **kw):
         seen = {}
-        real_stop, real_start = disk_ops.stop_vm, disk_ops.start_vm
+        real_stop = disk_ops.stop_vm
 
         def stop(ns, vm, timeout=300):
             seen["stop"] = timeout
             return real_stop(ns, vm, timeout)
 
-        def start(ns, vm, timeout=300):
-            seen["start"] = timeout
-            return False, float(timeout)       # VM never reaches Running
+        def start(ns, vm, pvcs, boot_timeout, ready_timeout, **_):
+            seen["start"] = boot_timeout
+            return {"started": False, "boot_time": float(boot_timeout), "waited": float(boot_timeout),
+                    "ready": {}, "phases": {}, "not_ready": {}}      # VM never reaches Running
 
         c = FakeCluster()
-        with mock.patch.object(disk_ops, "stop_vm", stop), mock.patch.object(disk_ops, "start_vm", start):
+        with mock.patch.object(disk_ops, "stop_vm", stop), mock.patch.object(disk_ops, "start_vm_tracking_volumes", start):
             with mock.patch.object(disk_ops, "run_cmd", c.run_cmd), \
                     mock.patch.object(disk_ops, "create_pvc", return_value=True), \
                     mock.patch.object(disk_ops.time, "time", c.time), \

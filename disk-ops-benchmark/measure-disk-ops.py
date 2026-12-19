@@ -449,6 +449,32 @@ def parse_volume_status(out: str) -> Dict[str, Dict[str, str]]:
     return entries
 
 
+def record_volume_phases(entries: Dict[str, Dict[str, str]], requested_at: Dict[str, float],
+                         ready: Dict[str, float], phases: Dict[str, Dict[str, float]],
+                         reasons: Dict[str, str], now: float) -> None:
+    """Fold one poll of the VMI's volumeStatus into the per-disk timings (in place).
+
+    `entries` maps volume name -> {'phase', 'target'}; times are seconds since each
+    disk's requested_at. 'listed' is when the disk first appeared in volumeStatus.
+    """
+    for pvc, t0 in requested_at.items():
+        if pvc in ready:
+            continue
+        entry = entries.get(pvc)
+        if entry is None:
+            continue
+        seen = phases[pvc]
+        seen.setdefault('listed', now - t0)
+        if entry['phase']:
+            seen.setdefault(entry['phase'], now - t0)
+        why = volume_status_problem(entry)
+        if why is None:
+            ready[pvc] = now - t0
+            seen.setdefault('Ready', now - t0)
+        else:
+            reasons[pvc] = why
+
+
 def wait_for_volumes_ready(namespace: str, vm_name: str, requested_at: Dict[str, float],
                            timeout: int, poll_interval: float = DEFAULT_VOLUME_POLL_INTERVAL
                            ) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]], Dict[str, str]]:
@@ -479,23 +505,7 @@ def wait_for_volumes_ready(namespace: str, vm_name: str, requested_at: Dict[str,
         rc, out, _ = run_cmd(cmd)
         now = time.time()
         if rc == 0:
-            entries = parse_volume_status(out)
-            for pvc, t0 in requested_at.items():
-                if pvc in ready:
-                    continue
-                entry = entries.get(pvc)
-                if entry is None:
-                    continue
-                seen = phases[pvc]
-                seen.setdefault('listed', now - t0)
-                if entry['phase']:
-                    seen.setdefault(entry['phase'], now - t0)
-                why = volume_status_problem(entry)
-                if why is None:
-                    ready[pvc] = now - t0
-                    seen.setdefault('Ready', now - t0)
-                else:
-                    reasons[pvc] = why
+            record_volume_phases(parse_volume_status(out), requested_at, ready, phases, reasons, now)
         if len(ready) == len(requested_at) or now >= deadline:
             break
         time.sleep(poll_interval)
@@ -619,17 +629,48 @@ def stop_vm(namespace: str, vm_name: str, timeout: int = 300) -> bool:
     return False
 
 
-def start_vm(namespace: str, vm_name: str, timeout: int = 300) -> Tuple[bool, float]:
-    """Start VM and wait for it to be running. Returns (success, boot_time)."""
-    start = time.time()
-    run_cmd(f"virtctl start {vm_name} -n {namespace}")
+def start_vm_tracking_volumes(namespace: str, vm_name: str, pvc_names: List[str],
+                              boot_timeout: int, ready_timeout: int,
+                              poll_interval: float = DEFAULT_VOLUME_POLL_INTERVAL) -> Dict:
+    """Start the VM, timing both the boot and the new volumes' phases from the start request.
 
-    while time.time() - start < timeout:
-        _, vmi_phase = get_vm_status(namespace, vm_name)
-        if vmi_phase == "Running":
-            return True, time.time() - start
-        time.sleep(5)
-    return False, time.time() - start
+    One `kubectl get vmi` per poll gives the VMI phase and every volume's status.
+    The wait for Running is bounded by `boot_timeout`; after that the volumes get up to
+    `ready_timeout` more to all be Ready (they usually are by then).
+
+    Returns {'started', 'boot_time', 'waited', 'ready', 'phases', 'not_ready'}:
+      boot_time  seconds from the start request until the VMI was Running (or the whole
+                 wait when it never was)
+      waited     seconds from the start request until this function stopped waiting
+      ready / phases / not_ready  as for wait_for_volumes_ready, measured from the start request
+    """
+    t0 = time.time()
+    run_cmd(f"virtctl start {vm_name} -n {namespace}")
+    requested_at = {pvc: t0 for pvc in pvc_names}
+    ready: Dict[str, float] = {}
+    phases: Dict[str, Dict[str, float]] = {pvc: {} for pvc in pvc_names}
+    reasons: Dict[str, str] = {pvc: "no volumeStatus entry" for pvc in pvc_names}
+    running_at: Optional[float] = None
+    while True:
+        state, vmi = get_vmi(namespace, vm_name)
+        now = time.time()
+        if state == 'present':
+            status = (vmi or {}).get('status') or {}
+            entries = {st.get('name'): {'phase': st.get('phase') or '', 'target': st.get('target') or ''}
+                       for st in (status.get('volumeStatus') or [])}
+            record_volume_phases(entries, requested_at, ready, phases, reasons, now)
+            if running_at is None and status.get('phase') == 'Running':
+                running_at = now
+        if running_at is None:
+            if now - t0 >= boot_timeout:
+                break
+        elif len(ready) == len(pvc_names) or now - running_at >= ready_timeout:
+            break
+        time.sleep(poll_interval)
+    return {"started": running_at is not None,
+            "boot_time": (running_at if running_at is not None else now) - t0,
+            "waited": now - t0, "ready": ready, "phases": phases,
+            "not_ready": {pvc: why for pvc, why in reasons.items() if pvc not in ready}}
 
 
 def _disk_config(spec: Optional[Dict], pvc_names: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -960,6 +1001,7 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         "disks_validated": 0,
         "api_attach_time": 0,
         "vm_boot_time": 0,
+        "volume_ready_time": 0,  # start request -> every new disk Ready in the new VMI
         "ssh_ready_time": 0,   # VMI Running -> guest accepts SSH
         "baseline_time": 0,    # reading the guest's disks beforehand; not part of total_time
         "validation_time": 0,
@@ -1087,10 +1129,12 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
     # Start VM
     logger.info(f"[{namespace}] Starting VM with {len(pvc_names)} new disks (template verified)...")
-    success, boot_time = start_vm(namespace, vm_name, power_timeout)
-    result["vm_boot_time"] = boot_time
+    started = start_vm_tracking_volumes(namespace, vm_name, pvc_names, power_timeout, attach_timeout)
+    result["vm_boot_time"] = started["boot_time"]
+    result["volume_ready_time"] = started["waited"]
+    result["volume_phases"] = slowest_phase_times(list(started["phases"].values()))
 
-    if not success:
+    if not started["started"]:
         result["errors"].append(f"VM not Running within {power_timeout}s of start")
         return finish()
     running_at = time.time()
@@ -1098,7 +1142,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     # Confirm the new VMI carries the same volume/disk pairs and reports each ready.
     # This is independent of --skip-validation (which only skips the guest SSH check).
     if pvc_names:
-        confirmed, problems = wait_for_vmi_disks(namespace, vm_name, pvc_names, old_uid, attach_timeout)
+        # readiness was already waited for (and timed) above, so this is one final check
+        confirmed, problems = wait_for_vmi_disks(namespace, vm_name, pvc_names, old_uid, 0)
         result["disks_attached"] = len(confirmed)
         for pvc, why in sorted(problems.items()):
             logger.error(f"[{namespace}] Not confirmed in new VMI: {pvc} ({why})")
@@ -1428,11 +1473,14 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "total_disks_validated": sum(r.get("disks_validated", 0) for r in coldplug_results),
             "avg_api_attach_time": avg(coldplug_results, "api_attach_time"),
             "avg_vm_boot_time": avg(coldplug_results, "vm_boot_time"),
+            "avg_volume_ready_time": avg(coldplug_results, "volume_ready_time"),
             "avg_ssh_ready_time": avg(coldplug_results, "ssh_ready_time"),
             "avg_baseline_time": avg(coldplug_results, "baseline_time"),
             "avg_validation_time": avg(coldplug_results, "validation_time"),
             "avg_total_time": avg(coldplug_results, "total_time"),
-            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "baseline_time", "validation_time", "total_time"),
+            **pct(coldplug_results, "api_attach_time", "vm_boot_time", "volume_ready_time", "baseline_time",
+                  "validation_time", "total_time"),
+            "phases": phase_stats(coldplug_results),
         } if coldplug_results else None,
         "unplug": {
             "count": len(unplug_results),
@@ -1511,13 +1559,19 @@ def print_summary(results: Dict, logger):
         print(f"  Disks Attached:    {cp['total_disks_attached']} (confirmed in VMI)")
         print(f"  Disks Validated:   {cp['total_disks_validated']}")
         print(f"  Avg API Time:      {cp['avg_api_attach_time']:.2f}s")
-        print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s")
+        print(f"  Avg VM Boot Time:  {cp['avg_vm_boot_time']:.2f}s (virtctl start -> VMI Running)")
+        print(f"  Avg Volume Ready:  {cp['avg_volume_ready_time']:.2f}s (virtctl start -> every new disk Ready)")
         print(f"  Avg SSH Ready:     {cp['avg_ssh_ready_time']:.2f}s (VMI Running -> guest accepts SSH)")
         print(f"  Avg Baseline:      {cp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
         print(f"  P50/P90/P95 API:   {fmt_pct(cp, 'api_attach_time')}")
         print(f"  P50/P90/P95 Boot:  {fmt_pct(cp, 'vm_boot_time')}")
+        print(f"  P50/P90/P95 Ready: {fmt_pct(cp, 'volume_ready_time')}")
         print(f"  P50/P90/P95 Total: {fmt_pct(cp, 'total_time')}")
+        if cp.get("phases"):
+            print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95):")
+            for phase, st in cp["phases"].items():
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s")
 
     if results.get("unplug"):
         up = results["unplug"]

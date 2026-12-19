@@ -185,6 +185,21 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95)", html)
             self.assertIn("5.000 / 5.000 / 5.000 / 5.000 s", html)
 
+    def test_disk_ops_coldplug_ready_and_phase_rows(self):
+        new = disk_ops.aggregate_results(
+            [{"namespace": "n1", "operation": "coldplug", "success": True, "disks_attached": 1,
+              "disks_accepted": 1, "disks_validated": 1, "api_attach_time": 1, "vm_boot_time": 30,
+              "volume_ready_time": 40, "validation_time": 1, "total_time": 90,
+              "volume_phases": {"MountedToPod": 35.0, "Ready": 40.0}}], {})
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
+            html = self.dash.build_disk_ops_content(folder, "u")
+            self.assertIn("Avg Volume Ready", html)
+            self.assertIn("Volume Ready P50 / P90 / P95", html)
+            self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95)", html)
+            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 s", html)
+
 
 if __name__ == "__main__":
     unittest.main()

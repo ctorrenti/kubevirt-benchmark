@@ -1475,11 +1475,15 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         </div>
         """
 
-    hp_phase_rows = "".join(
-        f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
-        f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s</td></tr>"
-        for phase, st in (hotplug.get("phases") or {}).items()
-    ) if hotplug else ""
+    def phase_rows(op):
+        return "".join(
+            f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
+            f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s</td></tr>"
+            for phase, st in (op.get("phases") or {}).items()
+        ) if op else ""
+
+    hp_phase_rows = phase_rows(hotplug)
+    cp_phase_rows = phase_rows(coldplug)
 
     hp_extra = f"""
     <tr><th>Disks Attached</th><td>{hotplug.get('total_disks_attached', 0)}</td></tr>
@@ -1498,10 +1502,13 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     <tr><th>Disks Validated</th><td>{coldplug.get('total_disks_validated', 0)}</td></tr>
     <tr><th>Avg API Attach</th><td>{coldplug.get('avg_api_attach_time', 0):.3f} s</td></tr>
     <tr><th>Avg VM Boot</th><td>{coldplug.get('avg_vm_boot_time', 0):.3f} s</td></tr>
+    <tr><th>Avg Volume Ready</th><td>{coldplug.get('avg_volume_ready_time', 0):.3f} s</td></tr>
     <tr><th>Avg Baseline (not in Total)</th><td>{coldplug.get('avg_baseline_time', 0):.3f} s</td></tr>
     <tr><th>Avg Validation</th><td>{coldplug.get('avg_validation_time', 0):.3f} s</td></tr>
     {pct_row('API Attach', coldplug, 'api_attach_time')}
     {pct_row('VM Boot', coldplug, 'vm_boot_time')}
+    {pct_row('Volume Ready', coldplug, 'volume_ready_time')}
+    {cp_phase_rows}
     """ if coldplug else ""
 
     up_extra = f"""
