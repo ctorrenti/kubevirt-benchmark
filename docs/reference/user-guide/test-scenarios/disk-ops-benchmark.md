@@ -134,11 +134,56 @@ password-based (`--vm-user` / `--vm-password`).
 | Metric | Description |
 |--------|-------------|
 | `api_attach_time` | Time to attach disk to stopped VM |
-| `vm_boot_time` | Time for VM to boot with new disk |
+| `vm_boot_time` | Time from `virtctl start` until the new VMI is Running (limit: `--power-timeout`) |
+| `volume_ready_time` | Time from `virtctl start` until every new disk is Ready in the new VMI (limit: `--attach-timeout`, counted from Running). Measured in the same loop as the boot, so it can finish before or after `vm_boot_time` |
+| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `virtctl start` request until the VM's slowest disk first reached it. Summarised across VMs as `phases` (avg, p50, p90, p95) in the results, console and dashboard. Resolution is the 1s poll interval. This separates the node staging the volumes (`MountedToPod`) from the rest of the boot |
 | `ssh_ready_time` | Time from the VMI reaching Running until the guest accepts SSH |
 | `baseline_time` | Time spent reading the guest's disks before the VM is stopped (it waits on the guest's SSH). Not included in `total_time` |
 | `validation_time` | Time to verify disk in VM via SSH |
 | `total_time` | End-to-end coldplug time, starting after the baseline read |
+
+## Interpreting Results
+
+### Read these first
+
+- **Success rate before timings.** A failed operation still contributes the time it spent, so a timeout appears as roughly the timeout value in the averages and in P90/P95. Compare runs only when success is 100%, or use P50.
+- **P50 is the typical VM, P95 is the tail.** A wide gap between them means the storage or node is inconsistent under load.
+- **Baseline is separate.** It is the guest disk read taken before the operation and is never part of `Total`.
+- **Check the disk counts.** `Disks Attached` (confirmed in the VMI) below `Disks Accepted` (coldplug) means disks were requested but never became ready. `Disks Validated` below `Disks Attached` means the VMI had them but the guest did not show them.
+
+### What each measurement covers
+
+| | Clock covers | Tells you about |
+|---|---|---|
+| `API` | The `virtctl addvolume` calls | The Kubernetes/KubeVirt control plane. Normally well under a second; if it grows with load, the API server or virt-controller is the limit |
+| `Volume Ready` | Hotplug: after the API calls until every new disk is Ready. Coldplug: from `virtctl start` until every new disk is Ready in the new VMI | The storage cost: provisioning, attach and node staging |
+| `Volume phases` | When the slowest disk reached each phase | Where `Volume Ready` was spent. `MountedToPod` is the node staging the volume and is usually the largest share |
+| `Boot` (coldplug) | `virtctl start` until the new VMI is Running | VM start-up including scheduling and volume staging. A value equal to `--power-timeout` means the start timed out |
+| `SSH Ready` (coldplug) | VMI Running until the guest accepts SSH | Guest OS boot, not storage |
+| `validation` | Checking the disks inside the guest over SSH | Guest visibility; small unless retries were needed |
+| `Total` | After the baseline: everything in the operation | End-to-end time. For coldplug it also includes the stop, PVC creation and the wait for the VM template to update, which are not reported separately |
+
+### Comparing hotplug and coldplug
+
+- **Storage cost:** hotplug `Volume Ready` against coldplug `Volume Ready`. Both include the node staging the volumes.
+- **Guest cost:** `SSH Ready` exists only in coldplug and is the guest OS boot.
+- **Control-plane health:** `API` in both flows.
+- **What limits you:** whichever of `Volume Ready`, `Boot` or `SSH Ready` grows as `--concurrency` or the VM count goes up.
+
+### Reading a failure
+
+| Symptom | Likely meaning |
+|---|---|
+| Hotplug `Volume Ready` at exactly `--attach-timeout` | The volumes never reached Ready on the node. Look at the `hp-volume` pod events for `FailedMapVolume` / `FailedAttachVolume` |
+| Coldplug `Boot` at exactly `--power-timeout` | The VM did not reach Running in time, often waiting for its new volumes. Check the virt-launcher and `hp-volume` pods |
+| Coldplug `Guest did not accept SSH within Ns` | The VM is Running but the guest never answered. Check the guest console log (`kubectl logs <virt-launcher> -c guest-console-log`); this is a guest or network problem, not storage |
+| `0/N` disks attached, never a partial count | The disks of one VM are staged together, so one failing volume blocks them all. Treat it as a node or storage problem |
+| Attached but `Disks Validated` is 0 | The VMI has the disks but the guest did not show them. The log lists the disks the guest saw and the baseline |
+| Healthy at first, failing everywhere later | Something accumulates per node, such as the number of attached LUNs or paths. See below |
+
+### Sizing the test
+
+Every volume is a device on the node. With block storage over Fibre Channel or iSCSI, a host has limits on the LUNs and paths it can discover. If a run starts healthy and then fails on every node with discovery errors (for example `fc discovery failed ... no devices found`), compare the number of volumes the run creates with what the nodes can attach. Count the VM root disks too: roughly `VMs x (1 + 2 x disks per VM)` volumes, spread over the worker nodes, for `--operation all`. Check the host's LUN and SCSI scan limits before raising the VM count.
 
 ## Validation
 
