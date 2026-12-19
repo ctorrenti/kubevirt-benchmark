@@ -47,6 +47,10 @@ console = Console()
               help='Attempts to see the new disks inside the VM before failing')
 @click.option('--validation-interval', default=10, type=click.IntRange(min=0), show_default=True,
               help='Seconds to wait between validation attempts')
+@click.option('--power-timeout', default=300, type=click.IntRange(min=1), show_default=True,
+              help='Coldplug: seconds to wait for the VM to stop, and again for it to start and reach '
+                   'Running (the Boot metric, which includes attaching every disk). Raise it if Boot '
+                   'fails at exactly this value')
 @click.option('--ssh-ready-timeout', default=300, type=click.IntRange(min=1), show_default=True,
               help='Coldplug: seconds to wait for the restarted guest to accept SSH before checking '
                    'its disks (not counted against --validation-retries)')
@@ -149,6 +153,7 @@ def disk_ops(ctx, **kwargs):
         'attach-timeout': kwargs['attach_timeout'],
         'vm-timeout': kwargs['vm_timeout'],
         'cleanup-timeout': kwargs['cleanup_timeout'],
+        'power-timeout': kwargs['power_timeout'],
         'ssh-ready-timeout': kwargs['ssh_ready_timeout'],
         'validation-retries': kwargs['validation_retries'],
         'validation-interval': kwargs['validation_interval'],

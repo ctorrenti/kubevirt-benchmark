@@ -100,6 +100,7 @@ password-based (`--vm-user` / `--vm-password`).
 | `--skip-validation` | `false` | Skip in-VM validation |
 | `--validation-retries` | `3` | Attempts to see the new disks inside the VM before failing |
 | `--validation-interval` | `10` | Seconds to wait between validation attempts |
+| `--power-timeout` | `300` | Coldplug: seconds to wait for the VM to stop, and again for it to start and reach Running. The start wait is the Boot metric and includes attaching every disk on the node. Raise it if Boot fails at exactly this value |
 | `--ssh-ready-timeout` | `300` | Coldplug: seconds to wait for the restarted guest to accept SSH before its disks are checked. Not counted against `--validation-retries` |
 
 ### Output Settings

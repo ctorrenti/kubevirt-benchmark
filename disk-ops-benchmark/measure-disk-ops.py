@@ -38,6 +38,7 @@ DEFAULT_VM_TIMEOUT = 600
 DEFAULT_VALIDATION_RETRIES = 3
 DEFAULT_VALIDATION_INTERVAL = 10
 DEFAULT_SSH_READY_TIMEOUT = 300
+DEFAULT_POWER_TIMEOUT = 300
 DEFAULT_CLEANUP_TIMEOUT = 600
 # PVC name prefixes this benchmark creates (see hotplug_disks / coldplug_disks)
 DISK_PVC_PREFIXES = ('hotplug-disk-', 'coldplug-disk-')
@@ -109,6 +110,10 @@ Examples:
                         help='Seconds to wait between validation attempts '
                              f'(default: {DEFAULT_VALIDATION_INTERVAL}s)')
 
+    parser.add_argument('--power-timeout', type=int, default=DEFAULT_POWER_TIMEOUT,
+                        help='Coldplug: seconds to wait for the VM to stop, and again for it to '
+                             f'start and reach Running (default: {DEFAULT_POWER_TIMEOUT}s). The start wait '
+                             'is the "Boot" metric: it includes attaching every disk on the node')
     parser.add_argument('--ssh-ready-timeout', type=int, default=DEFAULT_SSH_READY_TIMEOUT,
                         help='Coldplug: seconds to wait for the restarted guest to accept SSH before '
                              f'checking its disks (default: {DEFAULT_SSH_READY_TIMEOUT}s). Not counted '
@@ -146,6 +151,8 @@ Examples:
         parser.error('--validation-retries must be at least 1')
     if args.validation_interval < 0:
         parser.error('--validation-interval must not be negative')
+    if args.power_timeout < 1:
+        parser.error('--power-timeout must be at least 1')
     if args.ssh_ready_timeout < 1:
         parser.error('--ssh-ready-timeout must be at least 1')
     return args
@@ -941,7 +948,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                    parallel: bool = False,
                    validation_retries: int = DEFAULT_VALIDATION_RETRIES,
                    validation_interval: int = DEFAULT_VALIDATION_INTERVAL,
-                   ssh_ready_timeout: int = DEFAULT_SSH_READY_TIMEOUT) -> Dict:
+                   ssh_ready_timeout: int = DEFAULT_SSH_READY_TIMEOUT,
+                   power_timeout: int = DEFAULT_POWER_TIMEOUT) -> Dict:
     """Perform coldplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -988,8 +996,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
     # Stop VM first; stop_vm returns only once the old VMI is confirmed deleted
     logger.info(f"[{namespace}] Stopping VM for coldplug...")
-    if not stop_vm(namespace, vm_name):
-        result["errors"].append("Failed to stop VM (old VMI still present)")
+    if not stop_vm(namespace, vm_name, power_timeout):
+        result["errors"].append(f"Failed to stop VM within {power_timeout}s (old VMI still present)")
         return finish()
 
     # Attach disks while VM is stopped
@@ -1079,11 +1087,11 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
     # Start VM
     logger.info(f"[{namespace}] Starting VM with {len(pvc_names)} new disks (template verified)...")
-    success, boot_time = start_vm(namespace, vm_name)
+    success, boot_time = start_vm(namespace, vm_name, power_timeout)
     result["vm_boot_time"] = boot_time
 
     if not success:
-        result["errors"].append("Failed to start VM")
+        result["errors"].append(f"VM not Running within {power_timeout}s of start")
         return finish()
     running_at = time.time()
 
@@ -1339,7 +1347,8 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
             parallel=args.parallel_attach,
             validation_retries=args.validation_retries,
             validation_interval=args.validation_interval,
-            ssh_ready_timeout=args.ssh_ready_timeout
+            ssh_ready_timeout=args.ssh_ready_timeout,
+            power_timeout=args.power_timeout
         )
         results.append(result)
 

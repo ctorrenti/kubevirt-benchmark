@@ -285,6 +285,45 @@ class StopTests(unittest.TestCase):
         self.assertEqual(accepted(c), [])
 
 
+class PowerTimeoutTests(unittest.TestCase):
+    """--power-timeout reaches the stop and start waits (they used a fixed 300s)."""
+
+    def run_with(self, **kw):
+        seen = {}
+        real_stop, real_start = disk_ops.stop_vm, disk_ops.start_vm
+
+        def stop(ns, vm, timeout=300):
+            seen["stop"] = timeout
+            return real_stop(ns, vm, timeout)
+
+        def start(ns, vm, timeout=300):
+            seen["start"] = timeout
+            return False, float(timeout)       # VM never reaches Running
+
+        c = FakeCluster()
+        with mock.patch.object(disk_ops, "stop_vm", stop), mock.patch.object(disk_ops, "start_vm", start):
+            with mock.patch.object(disk_ops, "run_cmd", c.run_cmd), \
+                    mock.patch.object(disk_ops, "create_pvc", return_value=True), \
+                    mock.patch.object(disk_ops.time, "time", c.time), \
+                    mock.patch.object(disk_ops.time, "sleep", c.sleep):
+                r = disk_ops.coldplug_disks(NS, VM, 4, "1Gi", "sc", None, True, 60, LOG,
+                                            parallel=True, **kw)
+        return r, seen
+
+    def test_default_is_300(self):
+        _, seen = self.run_with()
+        self.assertEqual(seen, {"stop": 300, "start": 300})
+
+    def test_configured_value_reaches_stop_and_start(self):
+        r, seen = self.run_with(power_timeout=1200)
+        self.assertEqual(seen, {"stop": 1200, "start": 1200})
+        self.assertIn("VM not Running within 1200s of start", r["errors"])
+
+    def test_cli_option_is_parsed(self):
+        with mock.patch.object(sys, "argv", ["x", "--start", "1", "--end", "1", "--storage-class", "sc", "--power-timeout", "900"]):
+            self.assertEqual(disk_ops.parse_args().power_timeout, 900)
+
+
 class GuestValidationTests(unittest.TestCase):
     """The guest is unreachable for a while after boot; that must not use up disk-check retries."""
     SSH = {"pod": "p", "pod_ns": "n", "user": "u", "password": "pw"}
