@@ -198,12 +198,23 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("Avg Volume Ready", html)
             self.assertIn("Volume Ready P50 / P90 / P95", html)
             self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95)", html)
-            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 s", html)
+            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 s (n=1/1)", html)
             self.assertIn("Avg SSH Ready", html)
             self.assertIn("SSH Ready P50 / P90 / P95", html)
             self.assertIn("21.000 / 21.000 / 21.000 s", html)
             self.assertIn("Vol Ready", html)
             self.assertIn("SSH Ready", html)
+
+    def test_disk_ops_phase_rows_follow_lifecycle_order(self):
+        phases = {name: {"count": 1, "avg": avg, "p50": avg, "p90": avg, "p95": avg}
+                  for name, avg in (("Ready", 5.0), ("MountedToPod", 4.0), ("listed", 9.0))}
+        data = {"hotplug": {"count": 1, "success_count": 1, "phases": phases}, "per_vm_results": []}
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "disk_ops_results.json").write_text(json.dumps(data))
+            html = self.dash.build_disk_ops_content(folder, "u")
+        self.assertLess(html.index("Phase listed"), html.index("Phase MountedToPod"))
+        self.assertLess(html.index("Phase MountedToPod"), html.index("Phase Ready"))
 
 
 if __name__ == "__main__":

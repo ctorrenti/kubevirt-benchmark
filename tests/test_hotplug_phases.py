@@ -171,6 +171,27 @@ class AggregateTests(unittest.TestCase):
             disk_ops.print_summary(agg, LOG)
         self.assertIn("Volume phases", out.getvalue())
         self.assertIn("Ready", out.getvalue())
+        self.assertIn("(n=10/10)", out.getvalue())
+
+    def test_console_shows_how_many_vms_a_phase_was_seen_on(self):
+        rows = self.rows()
+        for r in rows[3:]:
+            r["volume_phases"]["MountedToPod"] = 30.0
+        agg = disk_ops.aggregate_results(rows, {})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            disk_ops.print_summary(agg, LOG)
+        self.assertIn("MountedToPod", out.getvalue())
+        self.assertIn("(n=7/10)", out.getvalue())
+
+    def test_phases_are_listed_in_lifecycle_order_not_by_average(self):
+        rows = self.rows()
+        for r in rows:
+            r["volume_phases"] = {"Ready": 10.0, "MountedToPod": 30.0, "AttachedToNode": 5.0,
+                                  "listed": 2.0, "Bound": 1.0, "Pending": 3.0, "Odd": 1.5}
+        ph = disk_ops.aggregate_results(rows, {})["hotplug"]["phases"]
+        self.assertEqual(list(ph), ["listed", "Pending", "Bound", "AttachedToNode",
+                                    "MountedToPod", "Ready", "Odd"])
 
     def test_results_without_phases_still_aggregate(self):
         rows = [{k: v for k, v in r.items() if k != "volume_phases"} for r in self.rows()]

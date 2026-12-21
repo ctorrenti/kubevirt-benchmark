@@ -1476,11 +1476,21 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         """
 
     def phase_rows(op):
-        return "".join(
-            f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
-            f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s</td></tr>"
-            for phase, st in (op.get("phases") or {}).items()
-        ) if op else ""
+        """One row per volume phase; n shows how many VMs the phase was seen on."""
+        if not op:
+            return ""
+        order = ("listed", "Pending", "Bound", "AttachedToNode", "MountedToPod", "Ready")
+        phases = op.get("phases") or {}
+        # Lifecycle order (also for results saved before it was ordered); unknown phases last.
+        ordered = sorted(phases.items(),
+                         key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), kv[1].get("avg", 0)))
+        rows = []
+        for phase, st in ordered:
+            seen = f" (n={st['count']}/{op.get('count', 0)})" if "count" in st else ""
+            rows.append(
+                f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
+                f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s{seen}</td></tr>")
+        return "".join(rows)
 
     hp_phase_rows = phase_rows(hotplug)
     cp_phase_rows = phase_rows(coldplug)

@@ -40,6 +40,9 @@ DEFAULT_VALIDATION_INTERVAL = 10
 DEFAULT_SSH_READY_TIMEOUT = 300
 DEFAULT_POWER_TIMEOUT = 300
 DEFAULT_BASELINE_TIMEOUT = 60
+# Volume phases in the order a disk moves through them; shown in this order everywhere.
+# Phases not listed here (e.g. a failure state) come after, by average time.
+VOLUME_PHASE_ORDER = ("listed", "Pending", "Bound", "AttachedToNode", "MountedToPod", "Ready")
 DEFAULT_CLEANUP_TIMEOUT = 600
 # PVC name prefixes this benchmark creates (see hotplug_disks / coldplug_disks)
 DISK_PVC_PREFIXES = ('hotplug-disk-', 'coldplug-disk-')
@@ -1484,7 +1487,11 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             stats[phase] = {"count": len(vals), "avg": round(sum(vals) / len(vals), 3),
                             "p50": percentile(vals, 50), "p90": percentile(vals, 90),
                             "p95": percentile(vals, 95)}
-        return dict(sorted(stats.items(), key=lambda kv: kv[1]["avg"]))
+        def position(item):
+            phase, st = item
+            known = VOLUME_PHASE_ORDER.index(phase) if phase in VOLUME_PHASE_ORDER else len(VOLUME_PHASE_ORDER)
+            return known, st["avg"]
+        return dict(sorted(stats.items(), key=position))
 
     summary = {
         "test_name": "Disk Operations Benchmark",
@@ -1589,9 +1596,10 @@ def print_summary(results: Dict, logger):
         print(f"  P50/P90/P95 Ready: {fmt_pct(hp, 'volume_ready_time')}")
         print(f"  P50/P90/P95 Total: {fmt_pct(hp, 'total_time')}")
         if hp.get("phases"):
-            print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95):")
+            print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95, n = VMs where it was seen):")
             for phase, st in hp["phases"].items():
-                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s")
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s"
+                      f"  (n={st['count']}/{hp['count']})")
 
     if results.get("coldplug"):
         cp = results["coldplug"]
@@ -1611,9 +1619,10 @@ def print_summary(results: Dict, logger):
         print(f"  P50/P90/P95 Ready: {fmt_pct(cp, 'volume_ready_time')}")
         print(f"  P50/P90/P95 Total: {fmt_pct(cp, 'total_time')}")
         if cp.get("phases"):
-            print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95):")
+            print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95, n = VMs where it was seen):")
             for phase, st in cp["phases"].items():
-                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s")
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f}s"
+                      f"  (n={st['count']}/{cp['count']})")
 
     if results.get("unplug"):
         up = results["unplug"]
