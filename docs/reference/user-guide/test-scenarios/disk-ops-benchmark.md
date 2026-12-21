@@ -100,6 +100,7 @@ password-based (`--vm-user` / `--vm-password`).
 | `--skip-validation` | `false` | Skip in-VM validation |
 | `--validation-retries` | `3` | Attempts to see the new disks inside the VM before failing |
 | `--validation-interval` | `10` | Seconds to wait between validation attempts |
+| `--baseline-timeout` | `60` | Seconds to wait for the guest to answer SSH and report a stable disk list before the operation (reported as `baseline_time`, not part of Total). If it never does, validation fails for that VM instead of guessing. Raise it when many VMs are probed at once |
 | `--power-timeout` | `300` | Coldplug: seconds to wait for the VM to stop, and again for it to start and reach Running. The start wait is the Boot metric and includes attaching every disk on the node. Raise it if Boot fails at exactly this value |
 | `--ssh-ready-timeout` | `300` | Coldplug: seconds to wait for the restarted guest to accept SSH before its disks are checked. Not counted against `--validation-retries` |
 
@@ -179,6 +180,7 @@ password-based (`--vm-user` / `--vm-password`).
 | Coldplug `Guest did not accept SSH within Ns` | The VM is Running but the guest never answered. Check the guest console log (`kubectl logs <virt-launcher> -c guest-console-log`); this is a guest or network problem, not storage |
 | `0/N` disks attached, never a partial count | The disks of one VM are staged together, so one failing volume blocks them all. Treat it as a node or storage problem |
 | Attached but `Disks Validated` is 0 | The VMI has the disks but the guest did not show them. The log lists the disks the guest saw and the baseline |
+| Attached, `Disks Validated` is 0, and the error says the guest's disks could not be read before the operation | The guest did not answer SSH for the whole baseline wait (`--baseline-timeout`, default 60s), usually because many VMs were probed at once. Without a baseline, new disks cannot be told apart from the disks the VM already had, so validation fails instead of guessing. The disks may well be fine: check them by hand, or raise `--baseline-timeout` or rerun with lower `--concurrency` |
 | Healthy at first, failing everywhere later | Something accumulates per node, such as the number of attached LUNs or paths. See below |
 
 ### Sizing the test

@@ -39,6 +39,7 @@ DEFAULT_VALIDATION_RETRIES = 3
 DEFAULT_VALIDATION_INTERVAL = 10
 DEFAULT_SSH_READY_TIMEOUT = 300
 DEFAULT_POWER_TIMEOUT = 300
+DEFAULT_BASELINE_TIMEOUT = 60
 DEFAULT_CLEANUP_TIMEOUT = 600
 # PVC name prefixes this benchmark creates (see hotplug_disks / coldplug_disks)
 DISK_PVC_PREFIXES = ('hotplug-disk-', 'coldplug-disk-')
@@ -114,6 +115,10 @@ Examples:
                         help='Coldplug: seconds to wait for the VM to stop, and again for it to '
                              f'start and reach Running (default: {DEFAULT_POWER_TIMEOUT}s). The start wait '
                              'is the "Boot" metric: it includes attaching every disk on the node')
+    parser.add_argument('--baseline-timeout', type=int, default=DEFAULT_BASELINE_TIMEOUT,
+                        help='Seconds to wait for the guest to answer SSH and report a stable disk list '
+                             f'before the operation (default: {DEFAULT_BASELINE_TIMEOUT}s). If it never does, '
+                             'validation fails for that VM, since new disks cannot be told apart from existing ones')
     parser.add_argument('--ssh-ready-timeout', type=int, default=DEFAULT_SSH_READY_TIMEOUT,
                         help='Coldplug: seconds to wait for the restarted guest to accept SSH before '
                              f'checking its disks (default: {DEFAULT_SSH_READY_TIMEOUT}s). Not counted '
@@ -153,6 +158,8 @@ Examples:
         parser.error('--validation-interval must not be negative')
     if args.power_timeout < 1:
         parser.error('--power-timeout must be at least 1')
+    if args.baseline_timeout < 1:
+        parser.error('--baseline-timeout must be at least 1')
     if args.ssh_ready_timeout < 1:
         parser.error('--ssh-ready-timeout must be at least 1')
     return args
@@ -544,12 +551,16 @@ def get_disk_devices(vm_ip: str, ssh_config: Dict) -> Optional[set]:
     return disks
 
 
-def get_baseline_disks(vm_ip: str, ssh_config: Dict, logger=None, settle_timeout: int = 60) -> set:
+def get_baseline_disks(vm_ip: str, ssh_config: Dict, logger=None,
+                       settle_timeout: int = 60) -> Optional[set]:
     """
     Capture the VM's disk set after it has stabilized.
 
     Device enumeration (cloud-init disk, zram, etc.) can lag early in boot, so we
     wait until two consecutive reads agree before trusting the baseline.
+
+    Returns None when the guest never answered with any disks: an empty set would make
+    every disk already in the VM count as a new one and let validation pass wrongly.
     """
     start = time.time()
     previous = None
@@ -559,7 +570,7 @@ def get_baseline_disks(vm_ip: str, ssh_config: Dict, logger=None, settle_timeout
             return current
         previous = current
         time.sleep(3)
-    return previous or set()
+    return previous or None
 
 
 def validate_disk_in_vm(vm_ip: str, expected_disks: int, ssh_config: Dict,
@@ -573,7 +584,11 @@ def validate_disk_in_vm(vm_ip: str, expected_disks: int, ssh_config: Dict,
     Returns (success, new_disk_count, time_taken).
     """
     start = time.time()
-    baseline = baseline_disks or set()
+    if baseline_disks is None:
+        if logger:
+            logger.error(f"{vm_ip}: no baseline disk list, so new disks cannot be told apart from existing ones")
+        return False, 0, 0.0
+    baseline = baseline_disks
 
     current = get_disk_devices(vm_ip, ssh_config)
     if current is None:
@@ -584,10 +599,12 @@ def validate_disk_in_vm(vm_ip: str, expected_disks: int, ssh_config: Dict,
     new_disks = current - baseline
     success = len(new_disks) >= expected_disks
     if logger:
-        log = logger.debug if success else logger.info    # show the evidence whenever disks are missing
+        # Show the evidence whenever the count is off: disks missing, or more than expected.
+        log = logger.debug if len(new_disks) == expected_disks else logger.info
         log(f"{vm_ip}: guest disks {sorted(current)}, baseline {sorted(baseline)}, "
             f"{len(new_disks)} new {sorted(new_disks)} (expected {expected_disks})")
-    return success, len(new_disks), time.time() - start
+    # Never report more validated disks than were attached: extras are not ours.
+    return success, min(len(new_disks), expected_disks) if success else len(new_disks), time.time() - start
 
 
 def get_vmi(namespace: str, vm_name: str) -> Tuple[str, Optional[Dict]]:
@@ -815,6 +832,10 @@ def validate_with_retries(namespace: str, vm_ip: str, expected: int, ssh_config:
     Makes up to `retries` attempts (at least 1), sleeping `interval` seconds between
     them. Returns (success, disks_found_on_last_attempt, total_validation_seconds).
     """
+    if baseline_disks is None:
+        logger.error(f"[{namespace}] Cannot validate: the guest's disks could not be read before the "
+                     f"operation, so new disks cannot be told apart from existing ones")
+        return False, 0, 0.0
     retries = max(1, retries)
     interval = max(0, interval)
     total_time = 0.0
@@ -838,7 +859,8 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                   skip_validation: bool, attach_timeout: int,
                   logger, parallel: bool = False,
                   validation_retries: int = DEFAULT_VALIDATION_RETRIES,
-                  validation_interval: int = DEFAULT_VALIDATION_INTERVAL) -> Dict:
+                  validation_interval: int = DEFAULT_VALIDATION_INTERVAL,
+                  baseline_timeout: int = DEFAULT_BASELINE_TIMEOUT) -> Dict:
     """Perform hotplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -859,12 +881,17 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
     # Capture the baseline disk set before hotplug (for set-difference validation).
     # It depends on how soon the guest answers SSH, not on attaching, so it is timed
     # on its own (baseline_time) and the total_time clock starts after it.
-    baseline_disks = set()
+    baseline_disks = None
     if not skip_validation and vm_ip and ssh_config:
         baseline_start = time.time()
-        baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
+        baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger, baseline_timeout)
         result["baseline_time"] = time.time() - baseline_start
-        logger.debug(f"[{namespace}] Baseline disks: {sorted(baseline_disks)}")
+        if baseline_disks is None:
+            logger.warning(f"[{namespace}] Could not read the guest's disks before the hotplug "
+                           f"(waited {result['baseline_time']:.0f}s, --baseline-timeout {baseline_timeout}); "
+                           f"validation will fail")
+        else:
+            logger.debug(f"[{namespace}] Baseline disks: {sorted(baseline_disks)}")
 
     start_total = time.time()
     attached_volumes = []
@@ -971,7 +998,11 @@ def hotplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
 
         if not success:
             result["disks_validated"] = 0
-            result["errors"].append(f"Validation failed: expected {result['disks_attached']}, found {disk_count}")
+            if baseline_disks is None:
+                result["errors"].append("Validation failed: the guest's disks could not be read before the "
+                                        "hotplug (no baseline; see --baseline-timeout), so new disks could not be identified")
+            else:
+                result["errors"].append(f"Validation failed: expected {result['disks_attached']}, found {disk_count}")
 
     result["volume_phases"] = slowest_phase_times(disk_phases)
     result["total_time"] = time.time() - start_total
@@ -990,7 +1021,8 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                    validation_retries: int = DEFAULT_VALIDATION_RETRIES,
                    validation_interval: int = DEFAULT_VALIDATION_INTERVAL,
                    ssh_ready_timeout: int = DEFAULT_SSH_READY_TIMEOUT,
-                   power_timeout: int = DEFAULT_POWER_TIMEOUT) -> Dict:
+                   power_timeout: int = DEFAULT_POWER_TIMEOUT,
+                   baseline_timeout: int = DEFAULT_BASELINE_TIMEOUT) -> Dict:
     """Perform coldplug operation on a single VM. If parallel=True, attach all disks concurrently."""
     result = {
         "namespace": namespace,
@@ -1017,9 +1049,14 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
         vm_ip = get_vm_ip(namespace, vm_name)
         if vm_ip:
             baseline_start = time.time()
-            baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger)
+            baseline_disks = get_baseline_disks(vm_ip, ssh_config, logger, baseline_timeout)
             result["baseline_time"] = time.time() - baseline_start
-            logger.debug(f"[{namespace}] Baseline disks before coldplug: {sorted(baseline_disks)}")
+            if baseline_disks is None:
+                logger.warning(f"[{namespace}] Could not read the guest's disks before the coldplug "
+                               f"(waited {result['baseline_time']:.0f}s, --baseline-timeout {baseline_timeout}); "
+                               f"validation will fail")
+            else:
+                logger.debug(f"[{namespace}] Baseline disks before coldplug: {sorted(baseline_disks)}")
 
     start_total = time.time()
     # Accepted addvolume requests as (pvc_name, volume_name). Exposed on the result
@@ -1168,6 +1205,9 @@ def coldplug_disks(namespace: str, vm_name: str, num_disks: int, disk_size: str,
                 )
                 result["validation_time"] += val_time
                 result["disks_validated"] = disk_count if success else 0
+                if not success and baseline_disks is None:
+                    result["errors"].append("Validation failed: the guest's disks could not be read before the "
+                                            "coldplug (no baseline; see --baseline-timeout), so new disks could not be identified")
 
     result["success"] = (result["disks_attached"] == num_disks and
                          (skip_validation or result["disks_validated"] >= num_disks))
@@ -1367,7 +1407,8 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
                 args.skip_validation, args.attach_timeout, logger,
                 parallel=args.parallel_attach,
                 validation_retries=args.validation_retries,
-                validation_interval=args.validation_interval
+                validation_interval=args.validation_interval,
+                baseline_timeout=args.baseline_timeout
             )
             results.append(result)
 
@@ -1393,7 +1434,8 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
             validation_retries=args.validation_retries,
             validation_interval=args.validation_interval,
             ssh_ready_timeout=args.ssh_ready_timeout,
-            power_timeout=args.power_timeout
+            power_timeout=args.power_timeout,
+            baseline_timeout=args.baseline_timeout
         )
         results.append(result)
 
