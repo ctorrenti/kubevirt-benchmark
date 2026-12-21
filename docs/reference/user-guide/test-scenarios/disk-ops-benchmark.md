@@ -147,8 +147,8 @@ password-based (`--vm-user` / `--vm-password`).
 
 ### Read these first
 
-- **Success rate before timings.** A failed operation still contributes the time it spent, so a timeout appears as roughly the timeout value in the averages and in P90/P95. Compare runs only when success is 100%, or use P50.
-- **P50 is the typical VM, P95 is the tail.** A wide gap between them means the storage or node is inconsistent under load.
+- **Success rate before timings.** A failed operation still contributes the time it spent, so a timeout appears as roughly the timeout value in the averages, in P90/P95 and in Max. Compare runs only when success is 100%, or use P50.
+- **P50 is the typical VM, P95 is the tail, Max is the single slowest VM.** A wide gap between P50 and P95 means the storage or node is inconsistent under load. Max is one VM, so it is often a timeout or a one-off; with fewer than 20 VMs P95 and Max are usually the same value.
 - **Baseline is separate.** It is the guest disk read taken before the operation and is never part of `Total`.
 - **Check the disk counts.** `Disks Attached` (confirmed in the VMI) below `Disks Accepted` (coldplug) means disks were requested but never became ready. `Disks Validated` below `Disks Attached` means the VMI had them but the guest did not show them.
 

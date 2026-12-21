@@ -1444,11 +1444,15 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     """
 
     def pct_row(label, d, key):
-        """'P50 / P90 / P95' row; blank for results recorded before percentiles existed."""
+        """'P50 / P90 / P95 / Max' row; blank for results recorded before percentiles existed."""
         cells = [d.get(f"p{p}_{key}") for p in (50, 90, 95)]
         if any(c is None for c in cells):
             return ""
-        return f"<tr><th>{label} P50 / P90 / P95</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
+        names = "P50 / P90 / P95"
+        if d.get(f"max_{key}") is not None:  # results saved before max existed lack it
+            cells.append(d[f"max_{key}"])
+            names += " / Max"
+        return f"<tr><th>{label} {names}</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
 
     # Operation summary tables
     def op_table(title, d, extra_rows=""):
@@ -1487,9 +1491,13 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         rows = []
         for phase, st in ordered:
             seen = f" (n={st['count']}/{op.get('count', 0)})" if "count" in st else ""
+            names, vals = "avg / P50 / P90 / P95", [st["avg"], st["p50"], st["p90"], st["p95"]]
+            if st.get("max") is not None:  # results saved before max existed lack it
+                names += " / Max"
+                vals.append(st["max"])
             rows.append(
-                f"<tr><th>Phase {html.escape(str(phase))} (avg / P50 / P90 / P95)</th>"
-                f"<td>{st['avg']:.3f} / {st['p50']:.3f} / {st['p90']:.3f} / {st['p95']:.3f} s{seen}</td></tr>")
+                f"<tr><th>Phase {html.escape(str(phase))} ({names})</th>"
+                f"<td>{' / '.join(f'{v:.3f}' for v in vals)} s{seen}</td></tr>")
         return "".join(rows)
 
     hp_phase_rows = phase_rows(hotplug)

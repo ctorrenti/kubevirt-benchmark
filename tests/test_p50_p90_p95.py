@@ -61,10 +61,11 @@ class DiskOpsTests(unittest.TestCase):
         self.assertEqual(hp["avg_total_time"], 5.5)
         self.assertEqual((hp["p50_total_time"], hp["p90_total_time"], hp["p95_total_time"]), (5, 9, 10))
         self.assertEqual(hp["p90_api_attach_time"], 9)
+        self.assertEqual((hp["max_total_time"], hp["max_api_attach_time"]), (10, 10))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             disk_ops.print_summary({"hotplug": hp}, mock.Mock())
-        self.assertIn("P50/P90/P95 Total: 5.00 / 9.00 / 10.00s", out.getvalue())
+        self.assertIn("P50/P90/P95/Max Total: 5.00 / 9.00 / 10.00 / 10.00s", out.getvalue())
 
     def test_unplug_and_empty_sections(self):
         rows = [{"namespace": "n", "operation": "unplug", "success": True, "disks_removed": 1, "total_time": 3.0}]
@@ -168,10 +169,21 @@ class DashboardTests(unittest.TestCase):
             folder = pathlib.Path(d)
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Total Time P50 / P90 / P95", html)
-            self.assertIn("5.000 / 9.000 / 10.000 s", html)
+            self.assertIn("Total Time P50 / P90 / P95 / Max", html)
+            self.assertIn("5.000 / 9.000 / 10.000 / 10.000 s", html)
             (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
             self.assertNotIn("P50 / P90 / P95", self.dash.build_disk_ops_content(folder, "u"))
+            # Saved before max existed: percentiles still show, without a Max column.
+            for k in [k for k in old["hotplug"] if k.startswith("max_")]:
+                del old["hotplug"][k]
+            for k in [k for k in new["hotplug"] if k.startswith("p50_")]:
+                old["hotplug"][k] = new["hotplug"][k]
+                old["hotplug"][k.replace("p50_", "p90_")] = new["hotplug"][k.replace("p50_", "p90_")]
+                old["hotplug"][k.replace("p50_", "p95_")] = new["hotplug"][k.replace("p50_", "p95_")]
+            (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
+            html = self.dash.build_disk_ops_content(folder, "u")
+            self.assertIn("Total Time P50 / P90 / P95</th>", html)
+            self.assertNotIn("/ Max", html)
 
     def test_disk_ops_phase_rows(self):
         new = disk_ops.aggregate_results(
@@ -182,8 +194,8 @@ class DashboardTests(unittest.TestCase):
             folder = pathlib.Path(d)
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95)", html)
-            self.assertIn("5.000 / 5.000 / 5.000 / 5.000 s", html)
+            self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95 / Max)", html)
+            self.assertIn("5.000 / 5.000 / 5.000 / 5.000 / 5.000 s", html)
 
     def test_disk_ops_coldplug_ready_and_phase_rows(self):
         new = disk_ops.aggregate_results(
@@ -196,12 +208,12 @@ class DashboardTests(unittest.TestCase):
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
             self.assertIn("Avg Volume Ready", html)
-            self.assertIn("Volume Ready P50 / P90 / P95", html)
-            self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95)", html)
-            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 s (n=1/1)", html)
+            self.assertIn("Volume Ready P50 / P90 / P95 / Max", html)
+            self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95 / Max)", html)
+            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 / 35.000 s (n=1/1)", html)
             self.assertIn("Avg SSH Ready", html)
-            self.assertIn("SSH Ready P50 / P90 / P95", html)
-            self.assertIn("21.000 / 21.000 / 21.000 s", html)
+            self.assertIn("SSH Ready P50 / P90 / P95 / Max", html)
+            self.assertIn("21.000 / 21.000 / 21.000 / 21.000 s", html)
             self.assertIn("Vol Ready", html)
             self.assertIn("SSH Ready", html)
 
