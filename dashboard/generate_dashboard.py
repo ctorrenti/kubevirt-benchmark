@@ -543,17 +543,18 @@ def build_capacity_content(folder: Path, uid: str) -> str:
     for op, st in timings.items():
         if not st.get("count"):
             continue
+        p99 = f"{st['p99']:,.2f}" if st.get("p99") is not None else "-"  # older results lack it
         timing_rows += (
             f"<tr><th>{timing_names.get(op, op)}</th><td>{st['count']}</td>"
             f"<td>{st['avg']:,.2f}</td><td>{st['p50']:,.2f}</td><td>{st['p90']:,.2f}</td>"
-            f"<td>{st['p95']:,.2f}</td><td>{st['max']:,.2f}</td></tr>"
+            f"<td>{st['p95']:,.2f}</td><td>{p99}</td><td>{st['max']:,.2f}</td></tr>"
         )
     timings_html = ""
     if timing_rows:
         timings_html = f"""
       <h4 class="mt-4">Operation Timings (s)</h4>
       <table class="table table-bordered table-striped w-auto">
-        <thead class="table-dark"><tr><th>Operation</th><th>Count</th><th>Avg</th><th>P50</th><th>P90</th><th>P95</th><th>Max</th></tr></thead>
+        <thead class="table-dark"><tr><th>Operation</th><th>Count</th><th>Avg</th><th>P50</th><th>P90</th><th>P95</th><th>P99</th><th>Max</th></tr></thead>
         <tbody>{timing_rows}</tbody>
       </table>
         """
@@ -1478,16 +1479,33 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
     </div>
     """
 
+    def op_name(d):
+        for name, section in (("hotplug", hotplug), ("coldplug", coldplug), ("unplug", unplug)):
+            if d is section:
+                return name
+        return None
+
     def pct_row(label, d, key):
-        """'P50 / P90 / P95 / Max' row; blank for results recorded before percentiles existed."""
-        cells = [d.get(f"p{p}_{key}") for p in (50, 90, 95)]
-        if any(c is None for c in cells):
+        """'P50 / P90 / P95 / P99 / Max' row.
+
+        Values the results don't store (saved before percentiles, P99 or Max
+        existed) are computed from the per-VM rows, over the same values the
+        average uses. The row is blank when there is nothing to compute from.
+        """
+        stored = {"P50": d.get(f"p50_{key}"), "P90": d.get(f"p90_{key}"), "P95": d.get(f"p95_{key}"),
+                  "P99": d.get(f"p99_{key}"), "Max": d.get(f"max_{key}")}
+        if any(v is None for v in stored.values()):
+            op = op_name(d)
+            vals = [r.get(key) for r in per_vm if r.get("operation") == op and r.get(key)] if op else []
+            if vals:
+                computed = {"P50": nearest_rank(vals, 50), "P90": nearest_rank(vals, 90),
+                            "P95": nearest_rank(vals, 95), "P99": nearest_rank(vals, 99), "Max": max(vals)}
+                stored = {k: (v if v is not None else computed[k]) for k, v in stored.items()}
+        cells = [(name, v) for name, v in stored.items() if v is not None]
+        if not cells:
             return ""
-        names = "P50 / P90 / P95"
-        if d.get(f"max_{key}") is not None:  # results saved before max existed lack it
-            cells.append(d[f"max_{key}"])
-            names += " / Max"
-        return f"<tr><th>{label} {names}</th><td>{' / '.join(f'{c:.3f}' for c in cells)} s</td></tr>"
+        return (f"<tr><th>{label} {' / '.join(n for n, _ in cells)}</th>"
+                f"<td>{' / '.join(f'{v:.3f}' for _, v in cells)} s</td></tr>")
 
     # Operation summary tables
     def op_table(title, d, extra_rows=""):
@@ -1527,9 +1545,10 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         for phase, st in ordered:
             seen = f" (n={st['count']}/{op.get('count', 0)})" if "count" in st else ""
             names, vals = "avg / P50 / P90 / P95", [st["avg"], st["p50"], st["p90"], st["p95"]]
-            if st.get("max") is not None:  # results saved before max existed lack it
-                names += " / Max"
-                vals.append(st["max"])
+            for extra, key in (("P99", "p99"), ("Max", "max")):  # results saved earlier lack these
+                if st.get(key) is not None:
+                    names += f" / {extra}"
+                    vals.append(st[key])
             rows.append(
                 f"<tr><th>Phase {html.escape(str(phase))} ({names})</th>"
                 f"<td>{' / '.join(f'{v:.3f}' for v in vals)} s{seen}</td></tr>")

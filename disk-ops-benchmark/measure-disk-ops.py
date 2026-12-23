@@ -1468,17 +1468,17 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
         return round(sum(vals) / len(vals), 3) if vals else 0
 
     def pct(lst, *keys):
-        """p50/p90/p95/max per timing key, over the same values avg() uses."""
+        """p50/p90/p95/p99/max per timing key, over the same values avg() uses."""
         out = {}
         for key in keys:
             vals = [r.get(key, 0) for r in lst if r.get(key)]
-            for p in (50, 90, 95):
+            for p in (50, 90, 95, 99):
                 out[f"p{p}_{key}"] = percentile(vals, p) or 0
             out[f"max_{key}"] = percentile(vals, 100) or 0
         return out
 
     def phase_stats(lst):
-        """Per volume phase: avg/p50/p90/p95/max of the time to reach it, across VMs."""
+        """Per volume phase: avg/p50/p90/p95/p99/max of the time to reach it, across VMs."""
         by_phase: Dict[str, List[float]] = {}
         for r in lst:
             for phase, secs in (r.get("volume_phases") or {}).items():
@@ -1488,6 +1488,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             stats[phase] = {"count": len(vals), "avg": round(sum(vals) / len(vals), 3),
                             "p50": percentile(vals, 50), "p90": percentile(vals, 90),
                             "p95": percentile(vals, 95),
+                            "p99": percentile(vals, 99),
                             "max": percentile(vals, 100)}
         def position(item):
             phase, st = item
@@ -1574,8 +1575,8 @@ def save_results(results: Dict, results_dir: str, px_version: str, disk_type: st
 
 
 def fmt_pct(stats: Dict, key: str) -> str:
-    """'p50 / p90 / p95 / maxs' for one timing key of an aggregated section."""
-    return " / ".join(f"{stats.get(f'{p}_{key}', 0):.2f}" for p in ("p50", "p90", "p95", "max")) + "s"
+    """'p50 / p90 / p95 / p99 / maxs' for one timing key of an aggregated section."""
+    return " / ".join(f"{stats.get(f'{p}_{key}', 0):.2f}" for p in ("p50", "p90", "p95", "p99", "max")) + "s"
 
 
 def print_summary(results: Dict, logger):
@@ -1594,13 +1595,13 @@ def print_summary(results: Dict, logger):
         print(f"  Avg Volume Ready:  {hp['avg_volume_ready_time']:.2f}s")
         print(f"  Avg Baseline:      {hp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {hp['avg_total_time']:.2f}s")
-        print(f"  P50/P90/P95/Max API:   {fmt_pct(hp, 'api_attach_time')}")
-        print(f"  P50/P90/P95/Max Ready: {fmt_pct(hp, 'volume_ready_time')}")
-        print(f"  P50/P90/P95/Max Total: {fmt_pct(hp, 'total_time')}")
+        print(f"  P50/P90/P95/P99/Max API:   {fmt_pct(hp, 'api_attach_time')}")
+        print(f"  P50/P90/P95/P99/Max Ready: {fmt_pct(hp, 'volume_ready_time')}")
+        print(f"  P50/P90/P95/P99/Max Total: {fmt_pct(hp, 'total_time')}")
         if hp.get("phases"):
-            print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95 / Max, n = VMs where it was seen):")
+            print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95 / P99 / Max, n = VMs where it was seen):")
             for phase, st in hp["phases"].items():
-                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f} / {st['max']:.2f}s"
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f} / {st['p99']:.2f} / {st['max']:.2f}s"
                       f"  (n={st['count']}/{hp['count']})")
 
     if results.get("coldplug"):
@@ -1616,14 +1617,14 @@ def print_summary(results: Dict, logger):
         print(f"  Avg SSH Ready:     {cp['avg_ssh_ready_time']:.2f}s (VMI Running -> guest accepts SSH)")
         print(f"  Avg Baseline:      {cp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
-        print(f"  P50/P90/P95/Max API:   {fmt_pct(cp, 'api_attach_time')}")
-        print(f"  P50/P90/P95/Max Boot:  {fmt_pct(cp, 'vm_boot_time')}")
-        print(f"  P50/P90/P95/Max Ready: {fmt_pct(cp, 'volume_ready_time')}")
-        print(f"  P50/P90/P95/Max Total: {fmt_pct(cp, 'total_time')}")
+        print(f"  P50/P90/P95/P99/Max API:   {fmt_pct(cp, 'api_attach_time')}")
+        print(f"  P50/P90/P95/P99/Max Boot:  {fmt_pct(cp, 'vm_boot_time')}")
+        print(f"  P50/P90/P95/P99/Max Ready: {fmt_pct(cp, 'volume_ready_time')}")
+        print(f"  P50/P90/P95/P99/Max Total: {fmt_pct(cp, 'total_time')}")
         if cp.get("phases"):
-            print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95 / Max, n = VMs where it was seen):")
+            print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95 / P99 / Max, n = VMs where it was seen):")
             for phase, st in cp["phases"].items():
-                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f} / {st['max']:.2f}s"
+                print(f"    {phase:<18} {st['avg']:.2f} / {st['p50']:.2f} / {st['p90']:.2f} / {st['p95']:.2f} / {st['p99']:.2f} / {st['max']:.2f}s"
                       f"  (n={st['count']}/{cp['count']})")
 
     if results.get("unplug"):
@@ -1632,7 +1633,7 @@ def print_summary(results: Dict, logger):
         print(f"  Success Rate:      {up['success_count']}/{up['count']} ({100*up['success_count']/up['count']:.1f}%)")
         print(f"  Disks Removed:     {up['total_disks_removed']}")
         print(f"  Avg Total Time:    {up['avg_total_time']:.2f}s")
-        print(f"  P50/P90/P95/Max Total: {fmt_pct(up, 'total_time')}")
+        print(f"  P50/P90/P95/P99/Max Total: {fmt_pct(up, 'total_time')}")
 
     print("=" * 70)
 

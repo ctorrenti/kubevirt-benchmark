@@ -125,7 +125,7 @@ password-based (`--vm-user` / `--vm-password`).
 |--------|-------------|
 | `api_attach_time` | Time for `virtctl addvolume` API call |
 | `volume_ready_time` | Time until the VMI reports every new disk ready (volumeStatus phase `Ready`, or a target device when there is no phase). Polled once per second, one `kubectl` call per VM per poll |
-| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `addvolume` request until the VM's slowest disk first reached it. `listed` is when the disk first appeared in the VMI status, which is what `volume_ready_time` measured in earlier versions. Summarised across VMs as `phases` (avg, p50, p90, p95) in the results, console and dashboard. Resolution is the 1s poll interval, and a phase is only recorded if a poll lands in it, so short phases are missing for some VMs. Each row shows `n`, the number of VMs it was seen on; compare rows only when `n` is similar |
+| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `addvolume` request until the VM's slowest disk first reached it. `listed` is when the disk first appeared in the VMI status, which is what `volume_ready_time` measured in earlier versions. Summarised across VMs as `phases` (avg, p50, p90, p95, p99, max) in the results, console and dashboard. Resolution is the 1s poll interval, and a phase is only recorded if a poll lands in it, so short phases are missing for some VMs. Each row shows `n`, the number of VMs it was seen on; compare rows only when `n` is similar |
 | `baseline_time` | Time spent reading the guest's disks before the hotplug (it waits on the guest's SSH). Not included in `total_time` |
 | `validation_time` | Time to verify disk in VM via SSH |
 | `total_time` | End-to-end hotplug time, starting after the baseline read |
@@ -137,7 +137,7 @@ password-based (`--vm-user` / `--vm-password`).
 | `api_attach_time` | Time to attach disk to stopped VM |
 | `vm_boot_time` | Time from `virtctl start` until the new VMI is Running (limit: `--power-timeout`) |
 | `volume_ready_time` | Time from `virtctl start` until every new disk is Ready in the new VMI (limit: `--attach-timeout`, counted from Running). Measured in the same loop as the boot, so it can finish before or after `vm_boot_time` |
-| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `virtctl start` request until the VM's slowest disk first reached it. Summarised across VMs as `phases` (avg, p50, p90, p95) in the results, console and dashboard. Resolution is the 1s poll interval, and a phase is only recorded if a poll lands in it, so short phases are missing for some VMs. Each row shows `n`, the number of VMs it was seen on; compare rows only when `n` is similar. This separates the node staging the volumes (`MountedToPod`) from the rest of the boot |
+| `volume_phases` | Per volume phase (`listed`, `Pending`, `AttachedToNode`, `MountedToPod`, `Ready`, ...): seconds from the `virtctl start` request until the VM's slowest disk first reached it. Summarised across VMs as `phases` (avg, p50, p90, p95, p99, max) in the results, console and dashboard. Resolution is the 1s poll interval, and a phase is only recorded if a poll lands in it, so short phases are missing for some VMs. Each row shows `n`, the number of VMs it was seen on; compare rows only when `n` is similar. This separates the node staging the volumes (`MountedToPod`) from the rest of the boot |
 | `ssh_ready_time` | Time from the VMI reaching Running until the guest accepts SSH |
 | `baseline_time` | Time spent reading the guest's disks before the VM is stopped (it waits on the guest's SSH). Not included in `total_time` |
 | `validation_time` | Time to verify disk in VM via SSH |
@@ -147,8 +147,8 @@ password-based (`--vm-user` / `--vm-password`).
 
 ### Read these first
 
-- **Success rate before timings.** A failed operation still contributes the time it spent, so a timeout appears as roughly the timeout value in the averages, in P90/P95 and in Max. Compare runs only when success is 100%, or use P50.
-- **P50 is the typical VM, P95 is the tail, Max is the single slowest VM.** A wide gap between P50 and P95 means the storage or node is inconsistent under load. Max is one VM, so it is often a timeout or a one-off; with fewer than 20 VMs P95 and Max are usually the same value.
+- **Success rate before timings.** A failed operation still contributes the time it spent, so a timeout appears as roughly the timeout value in the averages, in P90/P95/P99 and in Max. Compare runs only when success is 100%, or use P50.
+- **P50 is the typical VM, P95 and P99 are the tail, Max is the single slowest VM.** A wide gap between P50 and P95 means the storage or node is inconsistent under load. Max is one VM, so it is often a timeout or a one-off. P99 needs about 100 VMs to be meaningful: with fewer, P99 and Max are the same value, and with fewer than 20 VMs P95 equals them too.
 - **Baseline is separate.** It is the guest disk read taken before the operation and is never part of `Total`.
 - **Check the disk counts.** `Disks Attached` (confirmed in the VMI) below `Disks Accepted` (coldplug) means disks were requested but never became ready. `Disks Validated` below `Disks Attached` means the VMI had them but the guest did not show them.
 

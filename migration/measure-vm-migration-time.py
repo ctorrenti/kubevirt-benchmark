@@ -58,7 +58,7 @@ from utils.common import (
     find_busiest_node, get_vms_on_node, remove_node_selectors,
     cleanup_test_namespaces, confirm_cleanup, print_cleanup_summary,
     list_resources_in_namespace, delete_vmim, save_migration_results,
-    get_command_for_logging,
+    get_command_for_logging, format_percentiles,
 )
 
 # Default configuration
@@ -1388,6 +1388,7 @@ def main():
         logger.info(f"    Average:              {avg_observed:.2f}s")
         logger.info(f"    Minimum:              {min_observed:.2f}s")
         logger.info(f"    Maximum:              {max_observed:.2f}s")
+        logger.info(f"    P50/P90/P95/P99:      {format_percentiles(observed_durations)}")
 
         if vmim_durations:
             avg_vmim = sum(vmim_durations) / len(vmim_durations)
@@ -1398,6 +1399,7 @@ def main():
             logger.info(f"    Average:              {avg_vmim:.2f}s")
             logger.info(f"    Minimum:              {min_vmim:.2f}s")
             logger.info(f"    Maximum:              {max_vmim:.2f}s")
+            logger.info(f"    P50/P90/P95/P99:      {format_percentiles(vmim_durations)}")
 
             # Calculate difference
             avg_diff = avg_observed - avg_vmim

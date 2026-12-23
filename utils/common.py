@@ -1977,19 +1977,19 @@ def print_summary_table(
         output(f"  Avg Time to Running:    {sum(running_times) / len(running_times):.2f}s")
         output(f"  Max Time to Running:    {max(running_times):.2f}s")
         output(f"  Min Time to Running:    {min(running_times):.2f}s")
-        output(f"  P50/P90/P95 Running:    {format_percentiles(running_times)}")
+        output(f"  P50/P90/P95/P99 Running: {format_percentiles(running_times)}")
 
     if ping_times:
         output(f"  Avg Time to Ping:       {sum(ping_times) / len(ping_times):.2f}s")
         output(f"  Max Time to Ping:       {max(ping_times):.2f}s")
         output(f"  Min Time to Ping:       {min(ping_times):.2f}s")
-        output(f"  P50/P90/P95 Ping:       {format_percentiles(ping_times)}")
+        output(f"  P50/P90/P95/P99 Ping:    {format_percentiles(ping_times)}")
 
     if not skip_clone and clone_times:
         output(f"  Avg Clone Duration:     {sum(clone_times) / len(clone_times):.2f}s")
         output(f"  Max Clone Duration:     {max(clone_times):.2f}s")
         output(f"  Min Clone Duration:     {min(clone_times):.2f}s")
-        output(f"  P50/P90/P95 Clone:      {format_percentiles(clone_times)}")
+        output(f"  P50/P90/P95/P99 Clone:   {format_percentiles(clone_times)}")
 
     output("=" * 95)
 
@@ -2009,7 +2009,7 @@ def percentile(values, p):
 
 
 def summarize_durations(values):
-    """avg/min/max plus nearest-rank p50/p90/p95 of a series of durations (seconds)."""
+    """avg/min/max plus nearest-rank p50/p90/p95/p99 of a series of durations (seconds)."""
     values = [v for v in values if v is not None]
     return {
         "count": len(values),
@@ -2019,12 +2019,13 @@ def summarize_durations(values):
         "p50": percentile(values, 50),
         "p90": percentile(values, 90),
         "p95": percentile(values, 95),
+        "p99": percentile(values, 99),
     }
 
 
 def format_percentiles(values):
-    """'P50/P90/P95: a / b / c' for console output ('-' where a series is empty)."""
-    cells = [percentile(values, p) for p in (50, 90, 95)]
+    """'a / b / c / d' (P50/P90/P95/P99) for console output ('-' where a series is empty)."""
+    cells = [percentile(values, p) for p in (50, 90, 95, 99)]
     return " / ".join(f"{c:.2f}s" if c is not None else "-" for c in cells)
 
 
@@ -2209,6 +2210,9 @@ def save_migration_results(args, results, base_dir="results", logger=None, total
     observed_times = [r[2] for r in results if r[1] and r[2]]
     vmim_times = [r[5] for r in results if r[1] and r[5]]
 
+    def percentile_fields(values):
+        return {f"p{p}": percentile(values, p) for p in (50, 90, 95, 99)}
+
     summary = {
         "total_vms": total,
         "successful": successful,
@@ -2220,6 +2224,7 @@ def save_migration_results(args, results, base_dir="results", logger=None, total
                 "avg": round(sum(observed_times) / len(observed_times), 2) if observed_times else None,
                 "min": round(min(observed_times), 2) if observed_times else None,
                 "max": round(max(observed_times), 2) if observed_times else None,
+                **percentile_fields(observed_times),
                 "count": len(observed_times),
             },
             {
@@ -2227,6 +2232,7 @@ def save_migration_results(args, results, base_dir="results", logger=None, total
                 "avg": round(sum(vmim_times) / len(vmim_times), 2) if vmim_times else None,
                 "min": round(min(vmim_times), 2) if vmim_times else None,
                 "max": round(max(vmim_times), 2) if vmim_times else None,
+                **percentile_fields(vmim_times),
                 "count": len(vmim_times),
             },
             {
@@ -2241,7 +2247,7 @@ def save_migration_results(args, results, base_dir="results", logger=None, total
     with open(summary_json_path, "w") as sf:
         json.dump(summary, sf, indent=4)
     with open(summary_csv_path, "w", newline="") as cf:
-        writer = csv.DictWriter(cf, fieldnames=["metric", "avg", "min", "max", "count"])
+        writer = csv.DictWriter(cf, fieldnames=["metric", "avg", "min", "max", "p50", "p90", "p95", "p99", "count"])
         writer.writeheader()
         for m in summary["metrics"]:
             if "avg" in m:
@@ -2250,6 +2256,10 @@ def save_migration_results(args, results, base_dir="results", logger=None, total
                     "avg": m.get("avg"),
                     "min": m.get("min"),
                     "max": m.get("max"),
+                    "p50": m.get("p50"),
+                    "p90": m.get("p90"),
+                    "p95": m.get("p95"),
+                    "p99": m.get("p99"),
                     "count": m.get("count"),
                 })
 
@@ -2452,7 +2462,7 @@ def save_capacity_results(results: dict, base_dir: str = "results", storage_driv
     timings = results.get('timings') or {}
     if timings:
         timings_path = os.path.join(output_dir, "chaos_benchmark_timings.csv")
-        fields = ["operation", "count", "avg", "min", "max", "p50", "p90", "p95"]
+        fields = ["operation", "count", "avg", "min", "max", "p50", "p90", "p95", "p99"]
         with open(timings_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()

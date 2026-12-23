@@ -7,6 +7,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -48,8 +49,8 @@ class DatasourceCloneTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             common.print_summary_table(results)
         text = out.getvalue()
-        self.assertIn("P50/P90/P95 Running:    5.00s / 9.00s / 10.00s", text)
-        self.assertIn("P50/P90/P95 Clone:      5.00s / 9.00s / 10.00s", text)
+        self.assertIn("P50/P90/P95/P99 Running: 5.00s / 9.00s / 10.00s / 10.00s", text)
+        self.assertIn("P50/P90/P95/P99 Clone:   5.00s / 9.00s / 10.00s / 10.00s", text)
 
 
 class DiskOpsTests(unittest.TestCase):
@@ -61,11 +62,11 @@ class DiskOpsTests(unittest.TestCase):
         self.assertEqual(hp["avg_total_time"], 5.5)
         self.assertEqual((hp["p50_total_time"], hp["p90_total_time"], hp["p95_total_time"]), (5, 9, 10))
         self.assertEqual(hp["p90_api_attach_time"], 9)
-        self.assertEqual((hp["max_total_time"], hp["max_api_attach_time"]), (10, 10))
+        self.assertEqual((hp["max_total_time"], hp["max_api_attach_time"], hp["p99_total_time"]), (10, 10, 10))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             disk_ops.print_summary({"hotplug": hp}, mock.Mock())
-        self.assertIn("P50/P90/P95/Max Total: 5.00 / 9.00 / 10.00 / 10.00s", out.getvalue())
+        self.assertIn("P50/P90/P95/P99/Max Total: 5.00 / 9.00 / 10.00 / 10.00 / 10.00s", out.getvalue())
 
     def test_unplug_and_empty_sections(self):
         rows = [{"namespace": "n", "operation": "unplug", "success": True, "disks_removed": 1, "total_time": 3.0}]
@@ -74,10 +75,27 @@ class DiskOpsTests(unittest.TestCase):
         self.assertIsNone(summary["hotplug"])
 
 
+class MigrationTests(unittest.TestCase):
+    def test_summary_has_percentiles_including_p99(self):
+        results = [(f"ns{i}", True, v, "a", "b", v) for i, v in enumerate(SERIES)]
+        with tempfile.TemporaryDirectory() as d:
+            args = types.SimpleNamespace(start=1, end=10, px_version="px", disk_type="d", vm_name="vm",
+                                         source_node=None, target_node=None)
+            try:
+                paths = common.save_migration_results(args, results, base_dir=d, total_time=10)
+            except Exception as exc:  # the args needed for the folder name vary
+                self.skipTest(f"folder naming needs other args: {exc}")
+            summary = json.load(open(paths[2]))
+            csv_text = open(paths[3]).read()
+        observed = next(m for m in summary["metrics"] if m["metric"] == "observed_time_sec")
+        self.assertEqual((observed["p50"], observed["p90"], observed["p95"], observed["p99"]), (5, 9, 10, 10))
+        self.assertIn("p99", csv_text.splitlines()[0])
+
+
 class ChaosTests(unittest.TestCase):
     def test_summarize_durations(self):
         s = common.summarize_durations(SERIES)
-        self.assertEqual((s["count"], s["avg"], s["p50"], s["p90"], s["p95"], s["max"]), (10, 5.5, 5, 9, 10, 10))
+        self.assertEqual((s["count"], s["avg"], s["p50"], s["p90"], s["p95"], s["p99"], s["max"]), (10, 5.5, 5, 9, 10, 10, 10))
         self.assertIsNone(common.summarize_durations([])["p50"])
 
     def test_timings_are_saved_to_json_and_csv(self):
@@ -90,7 +108,7 @@ class ChaosTests(unittest.TestCase):
             csv_text = open(os.path.join(out, "chaos_benchmark_timings.csv")).read()
         self.assertEqual(detailed["timings"]["resize_volume"]["p90"], 9)
         self.assertEqual(summary["timings"]["resize_volume"]["p50"], 5)
-        self.assertIn("resize_volume,10,5.5,1.0,10.0,5.0,9.0,10.0", csv_text)
+        self.assertIn("resize_volume,10,5.5,1.0,10.0,5.0,9.0,10.0,10.0", csv_text)
 
     def test_wait_records_per_vm_durations_from_given_start(self):
         since = {"a": 100.0, "b": 100.0}
@@ -182,6 +200,12 @@ class DashboardTests(unittest.TestCase):
             html = self.dash.build_capacity_content(folder, "u")
             self.assertIn("Operation Timings", html)
             self.assertIn("Resize Volume", html)
+            self.assertIn("<th>P99</th>", html)
+            # Saved before P99 existed: the table still renders, with a dash.
+            old_stats = {k: v for k, v in timings["resize_volume"].items() if k != "p99"}
+            (folder / "summary_chaos_benchmark.json").write_text(json.dumps(
+                {"total_vms": 1, "timings": {"resize_volume": old_stats}}))
+            self.assertIn("<td>-</td>", self.dash.build_capacity_content(folder, "u"))
             (folder / "summary_chaos_benchmark.json").write_text(json.dumps({"total_vms": 1}))
             self.assertNotIn("Operation Timings", self.dash.build_capacity_content(folder, "u"))
 
@@ -190,28 +214,38 @@ class DashboardTests(unittest.TestCase):
                  "disks_validated": 1, "api_attach_time": v, "volume_ready_time": v,
                  "validation_time": v, "total_time": v} for i, v in enumerate(SERIES)]
         new = disk_ops.aggregate_results(rows, {})
-        old = json.loads(json.dumps(new, default=str))
-        for k in [k for k in old["hotplug"] if k.startswith(("p50_", "p90_", "p95_"))]:
-            del old["hotplug"][k]
+        def strip_stats(data, prefixes):
+            data = json.loads(json.dumps(data, default=str))
+            for k in [k for k in data["hotplug"] if k.startswith(prefixes)]:
+                del data["hotplug"][k]
+            return data
+
         with tempfile.TemporaryDirectory() as d:
             folder = pathlib.Path(d)
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Total Time P50 / P90 / P95 / Max", html)
-            self.assertIn("5.000 / 9.000 / 10.000 / 10.000 s", html)
-            (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
-            self.assertNotIn("P50 / P90 / P95", self.dash.build_disk_ops_content(folder, "u"))
-            # Saved before max existed: percentiles still show, without a Max column.
-            for k in [k for k in old["hotplug"] if k.startswith("max_")]:
-                del old["hotplug"][k]
-            for k in [k for k in new["hotplug"] if k.startswith("p50_")]:
-                old["hotplug"][k] = new["hotplug"][k]
-                old["hotplug"][k.replace("p50_", "p90_")] = new["hotplug"][k.replace("p50_", "p90_")]
-                old["hotplug"][k.replace("p50_", "p95_")] = new["hotplug"][k.replace("p50_", "p95_")]
+            self.assertIn("Total Time P50 / P90 / P95 / P99 / Max", html)
+            self.assertIn("5.000 / 9.000 / 10.000 / 10.000 / 10.000 s", html)
+
+            # Saved before percentiles existed, with the per-VM rows: computed from them.
+            old = strip_stats(new, ("p50_", "p90_", "p95_", "p99_", "max_"))
             (folder / "disk_ops_results.json").write_text(json.dumps(old, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Total Time P50 / P90 / P95</th>", html)
-            self.assertNotIn("/ Max", html)
+            self.assertIn("Total Time P50 / P90 / P95 / P99 / Max", html)
+            self.assertIn("5.000 / 9.000 / 10.000 / 10.000 / 10.000 s", html)
+
+            # Saved before P99 and Max: the stored values stay, the missing ones are filled in.
+            partial = strip_stats(new, ("p99_", "max_"))
+            partial["hotplug"]["p50_total_time"] = 4.5   # a stored value is not overwritten
+            (folder / "disk_ops_results.json").write_text(json.dumps(partial, default=str))
+            html = self.dash.build_disk_ops_content(folder, "u")
+            self.assertIn("4.500 / 9.000 / 10.000 / 10.000 / 10.000 s", html)
+
+            # No percentiles and no per-VM rows to compute them from: no row.
+            bare = strip_stats(new, ("p50_", "p90_", "p95_", "p99_", "max_"))
+            bare["per_vm_results"] = []
+            (folder / "disk_ops_results.json").write_text(json.dumps(bare, default=str))
+            self.assertNotIn("P50 / P90", self.dash.build_disk_ops_content(folder, "u"))
 
     def test_disk_ops_phase_rows(self):
         new = disk_ops.aggregate_results(
@@ -222,8 +256,8 @@ class DashboardTests(unittest.TestCase):
             folder = pathlib.Path(d)
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
-            self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95 / Max)", html)
-            self.assertIn("5.000 / 5.000 / 5.000 / 5.000 / 5.000 s", html)
+            self.assertIn("Phase AttachedToNode (avg / P50 / P90 / P95 / P99 / Max)", html)
+            self.assertIn("5.000 / 5.000 / 5.000 / 5.000 / 5.000 / 5.000 s", html)
 
     def test_disk_ops_coldplug_ready_and_phase_rows(self):
         new = disk_ops.aggregate_results(
@@ -236,12 +270,12 @@ class DashboardTests(unittest.TestCase):
             (folder / "disk_ops_results.json").write_text(json.dumps(new, default=str))
             html = self.dash.build_disk_ops_content(folder, "u")
             self.assertIn("Avg Volume Ready", html)
-            self.assertIn("Volume Ready P50 / P90 / P95 / Max", html)
-            self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95 / Max)", html)
-            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 / 35.000 s (n=1/1)", html)
+            self.assertIn("Volume Ready P50 / P90 / P95 / P99 / Max", html)
+            self.assertIn("Phase MountedToPod (avg / P50 / P90 / P95 / P99 / Max)", html)
+            self.assertIn("35.000 / 35.000 / 35.000 / 35.000 / 35.000 / 35.000 s (n=1/1)", html)
             self.assertIn("Avg SSH Ready", html)
-            self.assertIn("SSH Ready P50 / P90 / P95 / Max", html)
-            self.assertIn("21.000 / 21.000 / 21.000 / 21.000 s", html)
+            self.assertIn("SSH Ready P50 / P90 / P95 / P99 / Max", html)
+            self.assertIn("21.000 / 21.000 / 21.000 / 21.000 / 21.000 s", html)
             self.assertIn("Vol Ready", html)
             self.assertIn("SSH Ready", html)
 

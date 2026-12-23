@@ -483,7 +483,7 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
         logger: Logger instance
         phases_executed: List to track which phases actually executed (modified in place)
         op_durations: Optional dict of operation name -> list of per-VM/per-volume
-            durations in seconds, appended to in place (feeds the p50/p90/p95 summary)
+            durations in seconds, appended to in place (feeds the p50/p90/p95/p99 summary)
 
     Returns:
         Tuple of (success, capacity_reached, vms_created)
@@ -776,12 +776,12 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
     timings = results.get('timings') or {}
     if timings:
         logger.info(f"\n{Colors.HEADER}Operation Timings (seconds):{Colors.ENDC}")
-        logger.info(f"  {'Operation':<24}{'Count':>6}{'Avg':>9}{'P50':>9}{'P90':>9}{'P95':>9}{'Max':>9}")
+        logger.info(f"  {'Operation':<24}{'Count':>6}{'Avg':>9}{'P50':>9}{'P90':>9}{'P95':>9}{'P99':>9}{'Max':>9}")
         for op, st in timings.items():
             if not st.get('count'):
                 continue
             logger.info(f"  {op:<24}{st['count']:>6}{st['avg']:>9.2f}{st['p50']:>9.2f}"
-                        f"{st['p90']:>9.2f}{st['p95']:>9.2f}{st['max']:>9.2f}")
+                        f"{st['p90']:>9.2f}{st['p95']:>9.2f}{st['p99']:>9.2f}{st['max']:>9.2f}")
 
     # Only show phases that were ACTUALLY executed (not based on skip flags)
     if phases_executed:
