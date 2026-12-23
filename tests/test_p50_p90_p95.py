@@ -137,6 +137,34 @@ class DashboardTests(unittest.TestCase):
                                             "P50 (s)", "P90 (s)", "P95 (s)", "Count"])
         self.assertEqual(df.iloc[0]["P90 (s)"], 9)
 
+    def test_nearest_rank_matches_the_benchmarks_rule(self):
+        self.assertEqual([self.dash.nearest_rank(SERIES, p) for p in (50, 90, 95, 99, 100)], [5, 9, 10, 10, 10])
+        self.assertIsNone(self.dash.nearest_rank([], 50))
+
+    def test_percentiles_are_backfilled_from_per_vm_rows(self):
+        """Results saved before percentiles existed get them from the per-VM rows."""
+        rows = [{"running_time_sec": v, "ping_time_sec": v, "success": True} for v in SERIES]
+        rows.append({"running_time_sec": 999, "ping_time_sec": 999, "success": False})
+        got = self.dash.backfill_percentiles("running_time_sec", {}, rows)
+        self.assertEqual((got["p50"], got["p90"], got["p95"], got["p99"]), (5, 9, 10, 10))  # failed VM excluded
+        self.assertEqual(self.dash.backfill_percentiles("running_time_sec", {}, []), {})
+        self.assertEqual(self.dash.backfill_percentiles("clone_duration_sec", {}, rows), {})  # no such values
+
+    def test_summary_table_backfills_old_results_and_shows_p99(self):
+        if not self.has_pandas:
+            self.skipTest("pandas not installed")
+        old = {"metrics": [{"metric": "running_time_sec", "avg": 5.5, "max": 10, "min": 1, "count": 10}]}
+        rows = [{"running_time_sec": v, "success": True} for v in SERIES]
+        df, _, _ = self.dash.summary_to_df(old, rows)
+        self.assertEqual(list(df.columns), ["Metric", "Average (s)", "Max (s)", "Min (s)",
+                                            "P50 (s)", "P90 (s)", "P95 (s)", "P99 (s)", "Count"])
+        self.assertEqual((df.iloc[0]["P50 (s)"], df.iloc[0]["P99 (s)"]), (5, 10))
+        # Stored percentiles win over recomputed ones.
+        stored = {"metrics": [{"metric": "running_time_sec", "avg": 5.5, "max": 10, "min": 1,
+                               "p50": 4, "p90": 8, "p95": 9, "p99": 10, "count": 10}]}
+        df, _, _ = self.dash.summary_to_df(stored, rows)
+        self.assertEqual(df.iloc[0]["P50 (s)"], 4)
+
     def test_summary_table_unchanged_for_old_results(self):
         if not self.has_pandas:
             self.skipTest("pandas not installed")

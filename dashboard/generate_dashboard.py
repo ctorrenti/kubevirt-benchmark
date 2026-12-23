@@ -143,10 +143,42 @@ def format_folder_name(folder_name: str) -> str:
         return folder_name
 
 
-def summary_to_df(summary_json):
+PERCENTILE_COLUMNS = (("p50", "P50 (s)", 50), ("p90", "P90 (s)", 90),
+                      ("p95", "P95 (s)", 95), ("p99", "P99 (s)", 99))
+
+
+def nearest_rank(values, p):
+    """Nearest-rank percentile, the same rule the benchmarks use when they save a summary."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, min(-(-p * len(ordered) // 100), len(ordered)))
+    return ordered[int(rank) - 1]
+
+
+def backfill_percentiles(metric_name, metric, results):
+    """Percentiles for a metric whose summary predates them, from the per-VM results.
+
+    Uses the per-VM rows saved next to the summary. Running and ping times are
+    counted for successful VMs only, as the benchmarks do; other metrics use
+    every row that has a value.
+    """
+    if not results:
+        return {}
+    only_successful = metric_name in ("running_time_sec", "ping_time_sec")
+    values = [r[metric_name] for r in results
+              if isinstance(r, dict) and isinstance(r.get(metric_name), (int, float))
+              and (not only_successful or r.get("success", True))]
+    return {key: nearest_rank(values, p) for key, _, p in PERCENTILE_COLUMNS} if values else {}
+
+
+def summary_to_df(summary_json, results=None):
     """
     Convert a summary JSON into a DataFrame for display.
     Ensures friendly metric names and rounds all numeric columns to 2 decimals.
+
+    results: the per-VM rows saved with the summary. Results recorded before
+    percentiles were added get them computed from these rows.
     """
     if not summary_json or "metrics" not in summary_json:
         return pd.DataFrame(), None, None
@@ -168,15 +200,18 @@ def summary_to_df(summary_json):
             "Min (s)": round(m.get("min", 0), 2) if m.get("min") is not None else None,
         }
         # Percentiles exist only in newer results; older summaries simply lack the columns
-        for key, label in (("p50", "P50 (s)"), ("p90", "P90 (s)"), ("p95", "P95 (s)")):
-            row[label] = round(m[key], 2) if m.get(key) is not None else None
+        missing = {k for k, _, _ in PERCENTILE_COLUMNS if m.get(k) is None}
+        computed = backfill_percentiles(metric, m, results) if missing else {}
+        for key, label, _ in PERCENTILE_COLUMNS:
+            value = m.get(key) if m.get(key) is not None else computed.get(key)
+            row[label] = round(value, 2) if value is not None else None
         row["Count"] = m.get("count", "")
         rows.append(row)
 
     df = pd.DataFrame(rows)
     # Drop percentile columns when no metric has them (results from before they were recorded)
-    df = df.drop(columns=[c for c in ("P50 (s)", "P90 (s)", "P95 (s)")
-                          if c in df.columns and df[c].isna().all()])
+    df = df.drop(columns=[label for _, label, _ in PERCENTILE_COLUMNS
+                          if label in df.columns and df[label].isna().all()])
     total_info = {
         "total_vms": summary_json.get("total_vms"),
         "successful": summary_json.get("successful"),
@@ -327,8 +362,8 @@ def build_creation_boot_content(folder: Path, uid: str) -> str:
         cols = [c for c in creation_df.columns if c != "success"] + ["success"]
         creation_df = creation_df[cols]
 
-    creation_summary_df, _, creation_total_info = summary_to_df(creation_summary)
-    boot_summary_df, _, boot_total_info = summary_to_df(boot_summary)
+    creation_summary_df, _, creation_total_info = summary_to_df(creation_summary, creation_results)
+    boot_summary_df, _, boot_total_info = summary_to_df(boot_summary, boot_results)
     creation_total_info = creation_total_info or {}
     boot_total_info = boot_total_info or {}
 
@@ -382,7 +417,7 @@ def build_migration_content(folder: Path, uid: str) -> str:
         cols = [c for c in migration_df.columns if c != "status"] + ["status"]
         migration_df = migration_df[cols]
 
-    migration_summary_df, migration_diff_row, migration_total_info = summary_to_df(migration_summary)
+    migration_summary_df, migration_diff_row, migration_total_info = summary_to_df(migration_summary, migration_results)
     migration_total_info = migration_total_info or {}
     total_time = migration_summary.get("total_migration_duration_sec") or migration_summary.get("total_test_duration_sec") if migration_summary else None
 
