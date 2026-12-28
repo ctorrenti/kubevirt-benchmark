@@ -469,9 +469,19 @@ def wait_for_vms_running_concurrent(vm_names: List[str], namespace: str, logger,
 
 
 
+def count_vm_pvcs(vm_names: List[str], namespace: str, concurrency: int, logger) -> int:
+    """Number of PVCs the given VMs actually use, read from the VMs (template volumes included)."""
+    if not vm_names:
+        return 0
+    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as executor:
+        return sum(len(names) for names in
+                   executor.map(lambda vm: get_vm_volume_names(vm, namespace, logger), vm_names))
+
+
 def run_iteration(iteration: int, namespace: str, storage_class: str, args, logger,
                   phases_executed: List[str],
-                  op_durations: Optional[Dict[str, List[float]]] = None) -> Tuple[bool, bool, int]:
+                  op_durations: Optional[Dict[str, List[float]]] = None,
+                  counts: Optional[Dict[str, int]] = None) -> Tuple[bool, bool, int]:
     """
     Run a single chaos test iteration with concurrent operations.
 
@@ -497,6 +507,8 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
     vm_names = [f"{args.vm_name}-{iteration}-{i}" for i in range(1, args.vms + 1)]
     if op_durations is None:
         op_durations = {}
+    if counts is None:
+        counts = {}
 
     def record(op, value):
         op_durations.setdefault(op, []).append(value)
@@ -550,6 +562,8 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
     phase_duration = time.time() - phase_start
     phases_executed.append('Create VMs')
     logger.info(f"{Colors.OKGREEN}Phase 1 COMPLETE: {len(successful_vms)} VMs running (took {phase_duration:.2f}s){Colors.ENDC}")
+    # The PVCs the VMs really have, whatever the template defines
+    counts['vm_pvcs'] = counts.get('vm_pvcs', 0) + count_vm_pvcs(successful_vms, namespace, args.concurrency, logger)
 
     # Phase 2: Resize Volumes (concurrent)
     if not args.skip_resize:
@@ -627,6 +641,7 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
 
         phase_duration = time.time() - phase_start
         phases_executed.append('Clone Volumes')
+        counts['cloned_pvcs'] = counts.get('cloned_pvcs', 0) + len(clones_created)
         logger.info(f"{Colors.OKGREEN}Phase 3 COMPLETE: {len(clones_created)} clones created (took {phase_duration:.2f}s){Colors.ENDC}")
     else:
         logger.info(f"\n{Colors.WARNING}Phase 3: SKIPPED (--skip-clone){Colors.ENDC}")
@@ -754,7 +769,8 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
     logger.info(f"\n{Colors.HEADER}Test Results:{Colors.ENDC}")
     logger.info(f"  Iterations completed:  {results.get('iterations_completed', 0)}")
     logger.info(f"  Total VMs created:     {results.get('total_vms', 0)}")
-    logger.info(f"  Total PVCs created:    {results.get('total_pvcs', 0)}")
+    logger.info(f"  Total PVCs created:    {results.get('total_pvcs', 0)}"
+                f" ({results.get('vm_pvcs', 0)} VM volumes, {results.get('cloned_pvcs', 0)} clones)")
     logger.info(f"  Test duration:         {results.get('duration_str', 'N/A')}")
 
     capacity_reached = results.get('capacity_reached', False)
@@ -830,6 +846,7 @@ def main():
     end_reason = 'unknown'
     phases_executed = []  # Track ACTUALLY executed phases
     op_durations = {}     # operation -> per-VM/per-volume durations, for percentiles
+    counts = {}           # PVCs really created: 'vm_pvcs' (VM volumes) and 'cloned_pvcs'
 
     try:
         iteration = 0
@@ -847,7 +864,7 @@ def main():
 
             # Run iteration
             success, cap_reached, vms_created = run_iteration(
-                iteration, args.namespace, storage_class, args, logger, phases_executed, op_durations
+                iteration, args.namespace, storage_class, args, logger, phases_executed, op_durations, counts
             )
 
             if cap_reached:
@@ -885,7 +902,9 @@ def main():
         'concurrency': args.concurrency,
         'iterations_completed': iterations_completed,
         'total_vms': total_vms,
-        'total_pvcs': total_vms * (args.data_volume_count + 1),
+        'total_pvcs': counts.get('vm_pvcs', 0) + counts.get('cloned_pvcs', 0),
+        'vm_pvcs': counts.get('vm_pvcs', 0),
+        'cloned_pvcs': counts.get('cloned_pvcs', 0),
         'duration_str': duration_str,
         'capacity_reached': capacity_reached,
         'end_reason': end_reason,

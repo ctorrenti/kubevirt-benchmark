@@ -110,6 +110,19 @@ class ChaosTests(unittest.TestCase):
         self.assertEqual(summary["timings"]["resize_volume"]["p50"], 5)
         self.assertIn("resize_volume,10,5.5,1.0,10.0,5.0,9.0,10.0,10.0", csv_text)
 
+    def test_pvcs_are_counted_from_the_vms_not_a_formula(self):
+        """A template with three volumes counts three per VM, whatever --data-volume-count says."""
+        volumes = {"vm-1": ["a", "b", "c"], "vm-2": ["d", "e", "f"], "vm-3": ["g"]}
+        with mock.patch.object(chaos, "get_vm_volume_names", side_effect=lambda vm, ns, lg: volumes[vm]):
+            self.assertEqual(chaos.count_vm_pvcs(["vm-1", "vm-2", "vm-3"], "ns", 2, mock.Mock()), 7)
+            self.assertEqual(chaos.count_vm_pvcs([], "ns", 2, mock.Mock()), 0)
+
+    def test_summary_line_splits_vm_volumes_and_clones(self):
+        logger = mock.Mock()
+        chaos.print_test_summary({"total_pvcs": 9, "vm_pvcs": 6, "cloned_pvcs": 3}, [], logger)
+        lines = [c.args[0] for c in logger.info.call_args_list]
+        self.assertIn("  Total PVCs created:    9 (6 VM volumes, 3 clones)", lines)
+
     def test_wait_records_per_vm_durations_from_given_start(self):
         since = {"a": 100.0, "b": 100.0}
         durations = {}
