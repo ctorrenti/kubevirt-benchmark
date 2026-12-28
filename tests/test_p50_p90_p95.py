@@ -123,6 +123,80 @@ class ChaosTests(unittest.TestCase):
         lines = [c.args[0] for c in logger.info.call_args_list]
         self.assertIn("  Total PVCs created:    9 (6 VM volumes, 3 clones)", lines)
 
+    def _args(self, **kw):
+        base = dict(vms=3, concurrency=3, vm_name="vm", vm_yaml="t.yaml", data_volume_count=0, min_vol_size=None,
+                    max_create_retries=1, scheduling_timeout=120, vm_timeout=1800, skip_resize=True,
+                    skip_clone=True, skip_restart=True, skip_snapshot=True)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_failure_text_names_the_timeout_that_fired(self):
+        args = self._args()
+        text = chaos.describe_vm_failures({"scheduling": 2}, args)
+        self.assertIn("2 VM(s) stayed in Scheduling/Provisioning/WaitingForVolumeBinding", text)
+        self.assertIn("120s (--scheduling-timeout)", text)
+        self.assertIn("1800s (--vm-timeout)", chaos.describe_vm_failures({"timeout": 1}, args))
+        self.assertIn("ErrorUnschedulable", chaos.describe_vm_failures({"capacity": 4}, args))
+        both = chaos.describe_vm_failures({"scheduling": 1, "timeout": 2}, args)
+        self.assertIn("--scheduling-timeout", both)
+        self.assertIn("--vm-timeout", both)
+
+    def test_concurrent_wait_counts_failure_reasons(self):
+        reasons = {}
+        replies = {"a": (True, ""), "b": (False, "scheduling"), "c": (False, "scheduling"), "d": (False, "timeout")}
+        with mock.patch.object(chaos, "wait_for_vm_running", side_effect=lambda vm, *a, **k: replies[vm]):
+            ok, bad, first = chaos.wait_for_vms_running_concurrent(
+                list(replies), "ns", mock.Mock(), reasons_out=reasons)
+        self.assertEqual((sorted(ok), sorted(bad)), (["a"], ["b", "c", "d"]))
+        self.assertEqual(reasons, {"scheduling": 2, "timeout": 1})
+
+    def _run_phase_one(self, reasons, failure_reason):
+        def fake_wait(vms, ns, logger, *a, reasons_out=None, **k):
+            reasons_out.update(reasons)
+            return [], list(vms), failure_reason
+        outcome, logger = {}, mock.Mock()
+        with mock.patch.object(chaos, "create_vm_with_data_volumes", return_value=True), \
+                mock.patch.object(chaos, "wait_for_vms_running_concurrent", side_effect=fake_wait):
+            result = chaos.run_iteration(1, "ns", "sc", self._args(), logger, [], None, None, outcome)
+        return result, outcome, logger
+
+    def test_scheduling_timeout_is_reported_as_such(self):
+        result, outcome, logger = self._run_phase_one({"scheduling": 3}, "scheduling")
+        self.assertEqual(result, (False, True, 0))  # still ends the run the way it did before
+        self.assertEqual(outcome["kind"], "scheduling_timeout")
+        self.assertEqual(outcome["phase"], "Create VMs")
+        self.assertIn("--scheduling-timeout", outcome["detail"])
+        warning = logger.warning.call_args.args[0]
+        self.assertIn("SCHEDULING TIMEOUT", warning)
+        self.assertNotIn("CAPACITY REACHED", warning)
+
+    def test_capacity_and_vm_timeout_are_told_apart(self):
+        result, outcome, logger = self._run_phase_one({"capacity": 3}, "capacity")
+        self.assertEqual((result, outcome["kind"]), ((False, True, 0), "capacity"))
+        self.assertIn("CAPACITY REACHED", logger.warning.call_args.args[0])
+        result, outcome, logger = self._run_phase_one({"timeout": 3}, "timeout")
+        self.assertEqual((result, outcome["kind"]), ((False, False, 0), "vm_timeout"))
+        self.assertIn("--vm-timeout", logger.error.call_args.args[0])
+
+    def test_final_report_says_which_wait_stopped_the_run(self):
+        def report(**results):
+            logger = mock.Mock()
+            chaos.print_test_summary(results, [], logger)
+            return "\n".join(str(c.args[0]) for c in logger.info.call_args_list)
+        text = report(capacity_reached=True, end_reason="capacity", end_kind="scheduling_timeout",
+                      end_detail="3 VM(s) stayed in Provisioning for more than 120s (--scheduling-timeout)")
+        self.assertIn("SCHEDULING TIMEOUT", text)
+        self.assertIn("(--scheduling-timeout)", text)
+        self.assertNotIn("CAPACITY LIMIT REACHED", text)
+        text = report(capacity_reached=True, end_reason="capacity", end_kind="capacity", end_detail="3 VM(s) reported ErrorUnschedulable")
+        self.assertIn("CAPACITY LIMIT REACHED", text)
+        self.assertIn("ErrorUnschedulable", text)
+        text = report(end_reason="error", end_kind="vm_timeout", end_phase="Restart VMs",
+                      end_detail="2 VM(s) did not reach Running within 1800s (--vm-timeout)")
+        self.assertIn("--vm-timeout", text)
+        self.assertIn("Phase: Restart VMs", text)
+        self.assertIn("Test encountered an error", report(end_reason="error"))  # results saved by older runs
+
     def test_wait_records_per_vm_durations_from_given_start(self):
         since = {"a": 100.0, "b": 100.0}
         durations = {}
@@ -221,6 +295,27 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("<td>-</td>", self.dash.build_capacity_content(folder, "u"))
             (folder / "summary_chaos_benchmark.json").write_text(json.dumps({"total_vms": 1}))
             self.assertNotIn("Operation Timings", self.dash.build_capacity_content(folder, "u"))
+
+    def test_chaos_dashboard_shows_which_wait_ended_the_run(self):
+        detail = "3 VM(s) stayed in Provisioning for more than 120s (--scheduling-timeout)"
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "summary_chaos_benchmark.json").write_text(json.dumps(
+                {"total_vms": 0, "capacity_reached": True}))
+            (folder / "chaos_benchmark_results.json").write_text(json.dumps({"config": {}, "results": {
+                "end_reason": "capacity", "end_kind": "scheduling_timeout", "end_phase": "Create VMs",
+                "end_detail": detail}}))
+            html = self.dash.build_capacity_content(folder, "u")
+            self.assertIn("Scheduling Timeout", html)
+            self.assertIn("(--scheduling-timeout)", html)
+            self.assertIn("Create VMs", html)
+            self.assertNotIn("Capacity Reached</span>", html)
+            # Results saved before this existed keep the old badge.
+            (folder / "chaos_benchmark_results.json").write_text(json.dumps({"config": {}, "results": {
+                "end_reason": "capacity"}}))
+            html = self.dash.build_capacity_content(folder, "u")
+            self.assertIn("Capacity Reached</span>", html)
+            self.assertNotIn("End Detail", html)
 
     def test_disk_ops_percentile_rows_and_old_results(self):
         rows = [{"namespace": f"n{i}", "operation": "hotplug", "success": True, "disks_attached": 1,

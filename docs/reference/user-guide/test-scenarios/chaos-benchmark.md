@@ -101,6 +101,18 @@ virtbench chaos-benchmark --cleanup-only --concurrency 1
 
 ## Troubleshooting
 
+### VMs not reaching Running
+
+The run ends in the first phase if VMs do not reach Running, and the final report says which wait stopped it:
+
+| Report says | What fired |
+|---|---|
+| `SCHEDULING TIMEOUT` | VMs stayed in `Scheduling`, `Provisioning` or `WaitingForVolumeBinding` for longer than `--scheduling-timeout` (default 120s) |
+| `CAPACITY LIMIT REACHED` | VMs reported `ErrorUnschedulable`: no node has room |
+| `--vm-timeout` in the message | VMs did not reach Running within `--vm-timeout` (default 1800s) |
+
+A scheduling timeout is still treated as the end of the capacity search, but it does not prove the cluster is full: slow volume provisioning also keeps a VM in `Provisioning`. On slower storage, raise `--scheduling-timeout` (keep `--vm-timeout` above it) to tell the two apart. The message, the phase and the number of VMs affected are saved in the results as `end_kind`, `end_phase` and `end_detail` and shown in the dashboard.
+
 ### Volume Resize Failures
 
 **Cause**: Storage class doesn't support volume expansion

@@ -481,7 +481,9 @@ def build_capacity_content(folder: Path, uid: str) -> str:
     """
 
     # Capacity status
-    if capacity_reached:
+    if capacity_reached and results_data.get("end_kind") == "scheduling_timeout":
+        status_html = '<span class="badge bg-warning text-dark">Scheduling Timeout</span>'
+    elif capacity_reached:
         status_html = '<span class="badge bg-success">Capacity Reached</span>'
     else:
         end_reason = results_data.get("end_reason", "unknown")
@@ -521,6 +523,10 @@ def build_capacity_content(folder: Path, uid: str) -> str:
         ("Capacity Reached", "Yes" if capacity_reached else "No"),
         ("End Reason", results_data.get("end_reason", "N/A")),
     ]
+    if results_data.get("end_detail"):  # newer results say which wait stopped the run
+        results_items.append(("End Detail", html.escape(str(results_data["end_detail"]))))
+        if results_data.get("end_phase"):
+            results_items.append(("End Phase", html.escape(str(results_data["end_phase"]))))
     for label, value in results_items:
         results_rows += f"<tr><th>{label}</th><td>{value}</td></tr>"
 

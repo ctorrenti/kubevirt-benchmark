@@ -428,13 +428,16 @@ def wait_for_vm_running(vm_name: str, namespace: str, logger, timeout: int = 180
 def wait_for_vms_running_concurrent(vm_names: List[str], namespace: str, logger,
                                      timeout: int = 1800, scheduling_timeout: int = 120,
                                      concurrency: int = 10, since: Optional[Dict[str, float]] = None,
-                                     durations_out: Optional[Dict[str, float]] = None
+                                     durations_out: Optional[Dict[str, float]] = None,
+                                     reasons_out: Optional[Dict[str, int]] = None
                                      ) -> Tuple[List[str], List[str], str]:
     """
     Wait for multiple VMs concurrently. Returns (successful, failed, failure_reason).
 
     If `since` (vm -> start timestamp) and `durations_out` are given, the seconds from
     that start until each VM reached Running are stored in durations_out.
+    If `reasons_out` is given, the number of VMs that failed for each reason
+    ('scheduling', 'capacity', 'timeout', 'error') is stored in it.
     """
     successful = []
     failed = []
@@ -457,16 +460,35 @@ def wait_for_vms_running_concurrent(vm_names: List[str], namespace: str, logger,
                         durations_out[vm_name] = finished_at - since[vm_name]
                 else:
                     failed.append(vm_name)
+                    if reasons_out is not None:
+                        reasons_out[reason] = reasons_out.get(reason, 0) + 1
                     if not failure_reason:
                         failure_reason = reason
             except Exception as e:
                 logger.error(f"Error waiting for VM {vm_name}: {e}")
                 failed.append(vm_name)
+                if reasons_out is not None:
+                    reasons_out['error'] = reasons_out.get('error', 0) + 1
                 if not failure_reason:
                     failure_reason = 'error'
 
     return successful, failed, failure_reason
 
+
+
+def describe_vm_failures(reasons: Dict[str, int], args) -> str:
+    """Say which wait fired and how many VMs it stopped, e.g. for the end-of-run message."""
+    parts = []
+    if reasons.get('scheduling'):
+        parts.append(f"{reasons['scheduling']} VM(s) stayed in Scheduling/Provisioning/WaitingForVolumeBinding "
+                     f"for more than {args.scheduling_timeout}s (--scheduling-timeout)")
+    if reasons.get('capacity'):
+        parts.append(f"{reasons['capacity']} VM(s) reported ErrorUnschedulable (no node has room)")
+    if reasons.get('timeout'):
+        parts.append(f"{reasons['timeout']} VM(s) did not reach Running within {args.vm_timeout}s (--vm-timeout)")
+    if reasons.get('error'):
+        parts.append(f"{reasons['error']} VM(s) entered an error state")
+    return "; ".join(parts) or "VMs failed to start"
 
 
 def count_vm_pvcs(vm_names: List[str], namespace: str, concurrency: int, logger) -> int:
@@ -481,7 +503,8 @@ def count_vm_pvcs(vm_names: List[str], namespace: str, concurrency: int, logger)
 def run_iteration(iteration: int, namespace: str, storage_class: str, args, logger,
                   phases_executed: List[str],
                   op_durations: Optional[Dict[str, List[float]]] = None,
-                  counts: Optional[Dict[str, int]] = None) -> Tuple[bool, bool, int]:
+                  counts: Optional[Dict[str, int]] = None,
+                  outcome: Optional[Dict[str, str]] = None) -> Tuple[bool, bool, int]:
     """
     Run a single chaos test iteration with concurrent operations.
 
@@ -509,6 +532,8 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
         op_durations = {}
     if counts is None:
         counts = {}
+    if outcome is None:
+        outcome = {}
 
     def record(op, value):
         op_durations.setdefault(op, []).append(value)
@@ -545,18 +570,28 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
     # Wait for VMs to be running (concurrent)
     logger.info(f"Waiting for {len(created_vms)} VMs to reach Running state (scheduling timeout: {args.scheduling_timeout}s)...")
     create_durations = {}
+    create_reasons = {}
     successful_vms, failed_vms, failure_reason = wait_for_vms_running_concurrent(
         created_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency,
-        since=created_at, durations_out=create_durations
+        since=created_at, durations_out=create_durations, reasons_out=create_reasons
     )
     for value in create_durations.values():
         record('create_vm_to_running', value)
 
     if failed_vms:
-        if failure_reason in ('scheduling', 'capacity'):
-            logger.warning(f"{Colors.WARNING}CAPACITY REACHED: {len(failed_vms)} VMs could not be scheduled{Colors.ENDC}")
+        detail = describe_vm_failures(create_reasons, args)
+        outcome.update(phase='Create VMs', detail=detail,
+                       kind={'scheduling': 'scheduling_timeout', 'capacity': 'capacity',
+                             'timeout': 'vm_timeout'}.get(failure_reason, 'error'))
+        if failure_reason == 'scheduling':
+            logger.warning(f"{Colors.WARNING}SCHEDULING TIMEOUT: {detail}. Slow volume provisioning also "
+                           f"triggers this, so it is not necessarily a capacity limit; raise "
+                           f"--scheduling-timeout to wait longer.{Colors.ENDC}")
             return False, True, len(successful_vms)
-        logger.error(f"Phase 1 FAILED: {len(failed_vms)} VMs failed to start (reason: {failure_reason})")
+        if failure_reason == 'capacity':
+            logger.warning(f"{Colors.WARNING}CAPACITY REACHED: {detail}{Colors.ENDC}")
+            return False, True, len(successful_vms)
+        logger.error(f"Phase 1 FAILED: {detail}")
         return False, False, len(successful_vms)
 
     phase_duration = time.time() - phase_start
@@ -672,14 +707,19 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
         # Wait for VMs to be running again
         logger.info("Waiting for VMs to be running after restart...")
         restart_durations = {}
+        restart_reasons = {}
         successful_vms, failed_vms, failure_reason = wait_for_vms_running_concurrent(
             successful_vms, namespace, logger, args.vm_timeout, args.scheduling_timeout, args.concurrency,
-            since=restarted_at, durations_out=restart_durations
+            since=restarted_at, durations_out=restart_durations, reasons_out=restart_reasons
         )
         for value in restart_durations.values():
             record('restart_vm_to_running', value)
         if failed_vms:
-            logger.error(f"Phase 4 FAILED: {len(failed_vms)} VMs failed to restart")
+            detail = describe_vm_failures(restart_reasons, args)
+            outcome.update(phase='Restart VMs', detail=detail,
+                           kind={'scheduling': 'scheduling_timeout', 'capacity': 'capacity',
+                                 'timeout': 'vm_timeout'}.get(failure_reason, 'error'))
+            logger.error(f"Phase 4 FAILED after the restart: {detail}")
             return False, False, len(successful_vms)
 
         phase_duration = time.time() - phase_start
@@ -774,8 +814,18 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
     logger.info(f"  Test duration:         {results.get('duration_str', 'N/A')}")
 
     capacity_reached = results.get('capacity_reached', False)
-    if capacity_reached:
+    end_detail = results.get('end_detail')
+    if capacity_reached and results.get('end_kind') == 'scheduling_timeout':
+        # The scheduling wait fired; that is not proof that the cluster is full
+        logger.info(f"\n{Colors.WARNING}⚠ SCHEDULING TIMEOUT (counted as the capacity limit){Colors.ENDC}")
+        logger.info(f"  {end_detail}")
+        logger.info(f"  VMs that reached Running before it: {results.get('total_vms', 0)}")
+        logger.info("  Volume provisioning slower than the timeout also causes this; "
+                    "raise --scheduling-timeout to tell the two apart.")
+    elif capacity_reached:
         logger.info(f"\n{Colors.OKGREEN}✓ CAPACITY LIMIT REACHED{Colors.ENDC}")
+        if end_detail:
+            logger.info(f"  {end_detail}")
         logger.info(f"  Maximum VMs that could be scheduled: {results.get('total_vms', 0)}")
     else:
         end_reason = results.get('end_reason', 'unknown')
@@ -785,7 +835,9 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
             logger.info(f"\n{Colors.WARNING}⚠ TEST INTERRUPTED{Colors.ENDC}")
         elif end_reason == 'error':
             logger.info(f"\n{Colors.FAIL}✗ TEST FAILED{Colors.ENDC}")
-            logger.info(f"  Test encountered an error.")
+            logger.info(f"  {end_detail}" if end_detail else "  Test encountered an error.")
+            if results.get('end_phase'):
+                logger.info(f"  Phase: {results['end_phase']}")
         else:
             logger.info(f"\n{Colors.WARNING}⚠ TEST ENDED{Colors.ENDC}")
 
@@ -847,6 +899,7 @@ def main():
     phases_executed = []  # Track ACTUALLY executed phases
     op_durations = {}     # operation -> per-VM/per-volume durations, for percentiles
     counts = {}           # PVCs really created: 'vm_pvcs' (VM volumes) and 'cloned_pvcs'
+    outcome = {}          # why the last iteration ended early: kind, phase, detail
 
     try:
         iteration = 0
@@ -864,7 +917,7 @@ def main():
 
             # Run iteration
             success, cap_reached, vms_created = run_iteration(
-                iteration, args.namespace, storage_class, args, logger, phases_executed, op_durations, counts
+                iteration, args.namespace, storage_class, args, logger, phases_executed, op_durations, counts, outcome
             )
 
             if cap_reached:
@@ -908,6 +961,9 @@ def main():
         'duration_str': duration_str,
         'capacity_reached': capacity_reached,
         'end_reason': end_reason,
+        'end_kind': outcome.get('kind'),
+        'end_phase': outcome.get('phase'),
+        'end_detail': outcome.get('detail'),
         'timings': {op: summarize_durations(v) for op, v in op_durations.items()},
     }
 
