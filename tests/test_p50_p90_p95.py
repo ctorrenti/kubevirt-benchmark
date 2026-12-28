@@ -197,6 +197,43 @@ class ChaosTests(unittest.TestCase):
         self.assertIn("Phase: Restart VMs", text)
         self.assertIn("Test encountered an error", report(end_reason="error"))  # results saved by older runs
 
+    def test_results_folder_uses_the_real_volume_count(self):
+        """Template with 4 volumes and --data-volume-count 0 must land in 4-disk, not 1-disk."""
+        def folder(**results):
+            with tempfile.TemporaryDirectory() as d:
+                out = common.save_capacity_results({"total_vms": 1, "data_volumes_per_vm": 0, **results}, d, "drv")
+                return pathlib.Path(out).parent.name
+        self.assertEqual(folder(volumes_per_vm=4), "4-disk")
+        self.assertEqual(folder(), "1-disk")                      # results without the figure: old rule
+        self.assertEqual(folder(data_volumes_per_vm=2), "3-disk")
+
+    def test_per_vm_volume_counts_and_template_count(self):
+        volumes = {"vm-1": ["a", "b", "c", "d"], "vm-2": ["e", "f", "g", "h"]}
+        with mock.patch.object(chaos, "get_vm_volume_names", side_effect=lambda vm, ns, lg: volumes[vm]):
+            self.assertEqual(chaos.count_vm_volumes(["vm-1", "vm-2"], "ns", 2, mock.Mock()), [4, 4])
+        template = """
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata: {name: "{{VM_NAME}}"}
+spec:
+  template:
+    spec:
+      domain: {memory: "{{VM_MEMORY}}"}
+      volumes:
+      - {name: root, dataVolume: {name: "{{VM_NAME}}-root"}}
+      - {name: d1, dataVolume: {name: "{{VM_NAME}}-d1"}}
+      - {name: d2, persistentVolumeClaim: {claimName: existing}}
+      - {name: d3, dataVolume: {name: "{{VM_NAME}}-d3"}}
+      - {name: ci, cloudInitNoCloud: {userData: x}}
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(template)
+        try:
+            self.assertEqual(chaos.template_volume_count(f.name), 4)  # cloud-init is not a PVC
+        finally:
+            os.unlink(f.name)
+        self.assertIsNone(chaos.template_volume_count("/nonexistent.yaml"))
+
     def test_wait_records_per_vm_durations_from_given_start(self):
         since = {"a": 100.0, "b": 100.0}
         durations = {}

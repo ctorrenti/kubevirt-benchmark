@@ -89,6 +89,8 @@ Results will be saved to:
 results/{storage-driver}/{num-disks}-disk/{timestamp}_chaos_benchmark_{total_vms}vms/
 ```
 
+`{num-disks}` is the number of volumes each VM really has: the volumes defined in the VM template plus any added by `--data-volume-count`. A template with four volumes run with `--data-volume-count 0` is saved under `4-disk`. If no VM got far enough to be inspected, the count is read from the template file. Results saved by earlier versions used `--data-volume-count + 1`.
+
 ## Cleanup
 
 ### Using virtbench CLI

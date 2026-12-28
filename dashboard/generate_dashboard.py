@@ -501,6 +501,7 @@ def build_capacity_content(folder: Path, uid: str) -> str:
     config_items = [
         ("VMs per Iteration", config.get("vms_per_iteration", "N/A")),
         ("Data Volumes per VM", config.get("data_volumes_per_vm", "N/A")),
+        ("Volumes per VM", config.get("volumes_per_vm") or "N/A"),
         ("Volume Size", config.get("volume_size", "N/A")),
         ("VM Memory", config.get("vm_memory", "N/A")),
         ("VM CPU Cores", config.get("vm_cpu_cores", "N/A")),

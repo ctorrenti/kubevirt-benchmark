@@ -2305,9 +2305,9 @@ def save_capacity_results(results: dict, base_dir: str = "results", storage_driv
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     total_vms = results.get('total_vms', 0)
 
-    # Calculate total disks per VM (data volumes + 1 root volume)
-    data_volumes_per_vm = results.get('data_volumes_per_vm', 0)
-    num_disks = data_volumes_per_vm + 1  # +1 for root volume
+    # Disks per VM: the volumes the VMs really have (template volumes included). Results
+    # without that figure fall back to the added data volumes plus the root volume.
+    num_disks = results.get('volumes_per_vm') or results.get('data_volumes_per_vm', 0) + 1
 
     # Build directory path
     driver_dir = storage_driver if storage_driver else "default"
@@ -2333,6 +2333,7 @@ def save_capacity_results(results: dict, base_dir: str = "results", storage_driv
             "storage_classes": results.get('storage_classes', 'N/A'),
             "vms_per_iteration": results.get('vms_per_iteration', 0),
             "data_volumes_per_vm": results.get('data_volumes_per_vm', 0),
+            "volumes_per_vm": results.get('volumes_per_vm'),
             "volume_size": results.get('volume_size', 'N/A'),
             "vm_memory": results.get('vm_memory', 'N/A'),
             "vm_cpu_cores": results.get('vm_cpu_cores', 0),

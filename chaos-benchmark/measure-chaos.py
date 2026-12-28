@@ -20,6 +20,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -491,13 +492,34 @@ def describe_vm_failures(reasons: Dict[str, int], args) -> str:
     return "; ".join(parts) or "VMs failed to start"
 
 
-def count_vm_pvcs(vm_names: List[str], namespace: str, concurrency: int, logger) -> int:
-    """Number of PVCs the given VMs actually use, read from the VMs (template volumes included)."""
+def count_vm_volumes(vm_names: List[str], namespace: str, concurrency: int, logger) -> List[int]:
+    """Per VM, the number of PVCs it actually uses, read from the VM (template volumes included)."""
     if not vm_names:
-        return 0
+        return []
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as executor:
-        return sum(len(names) for names in
-                   executor.map(lambda vm: get_vm_volume_names(vm, namespace, logger), vm_names))
+        return [len(names) for names in
+                executor.map(lambda vm: get_vm_volume_names(vm, namespace, logger), vm_names)]
+
+
+def count_vm_pvcs(vm_names: List[str], namespace: str, concurrency: int, logger) -> int:
+    """Total number of PVCs the given VMs actually use."""
+    return sum(count_vm_volumes(vm_names, namespace, concurrency, logger))
+
+
+def template_volume_count(vm_yaml: str) -> Optional[int]:
+    """PVC-backed volumes the VM template defines (None if it can't be read).
+
+    Used for the results folder name when no VM got far enough to be inspected.
+    """
+    try:
+        import yaml as pyyaml
+        with open(vm_yaml, 'r') as f:
+            text = re.sub(r'\{\{[^}]*\}\}', 'x', f.read())
+        template = pyyaml.safe_load(text)
+        volumes = template['spec']['template']['spec'].get('volumes', [])
+        return sum(1 for v in volumes if 'dataVolume' in v or 'persistentVolumeClaim' in v)
+    except Exception:
+        return None
 
 
 def run_iteration(iteration: int, namespace: str, storage_class: str, args, logger,
@@ -598,7 +620,9 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
     phases_executed.append('Create VMs')
     logger.info(f"{Colors.OKGREEN}Phase 1 COMPLETE: {len(successful_vms)} VMs running (took {phase_duration:.2f}s){Colors.ENDC}")
     # The PVCs the VMs really have, whatever the template defines
-    counts['vm_pvcs'] = counts.get('vm_pvcs', 0) + count_vm_pvcs(successful_vms, namespace, args.concurrency, logger)
+    per_vm = count_vm_volumes(successful_vms, namespace, args.concurrency, logger)
+    counts['vm_pvcs'] = counts.get('vm_pvcs', 0) + sum(per_vm)
+    counts['volumes_per_vm'] = max([counts.get('volumes_per_vm', 0)] + per_vm)
 
     # Phase 2: Resize Volumes (concurrent)
     if not args.skip_resize:
@@ -800,7 +824,8 @@ def print_test_summary(results: dict, phases_executed: List[str], logger):
     logger.info(f"\n{Colors.HEADER}Test Configuration:{Colors.ENDC}")
     logger.info(f"  Storage Class(es):     {results.get('storage_classes', 'N/A')}")
     logger.info(f"  VMs per iteration:     {results.get('vms_per_iteration', 'N/A')}")
-    logger.info(f"  Data volumes per VM:   {results.get('data_volumes_per_vm', 'N/A')}")
+    logger.info(f"  Data volumes per VM:   {results.get('data_volumes_per_vm', 'N/A')} (added by --data-volume-count)")
+    logger.info(f"  Volumes per VM:        {results.get('volumes_per_vm') or 'N/A'} (including those in the template)")
     logger.info(f"  Volume size:           {results.get('volume_size', 'N/A')}")
     logger.info(f"  VM Memory:             {results.get('vm_memory', 'N/A')}")
     logger.info(f"  VM CPU Cores:          {results.get('vm_cpu_cores', 'N/A')}")
@@ -944,11 +969,19 @@ def main():
     duration = time.time() - start_time
     duration_str = f"{duration:.2f}s ({duration/60:.2f} minutes)"
 
+    # Volumes per VM: what the VMs really had; failing that (no VM got far enough), the template's own plus the added ones
+    volumes_per_vm = counts.get('volumes_per_vm')
+    if not volumes_per_vm:
+        in_template = template_volume_count(args.vm_yaml)
+        volumes_per_vm = in_template + args.data_volume_count if in_template is not None else None
+
     # Build results
     results = {
         'storage_classes': ', '.join(storage_classes),
         'vms_per_iteration': args.vms,
         'data_volumes_per_vm': args.data_volume_count,
+        # Root + data volumes the VMs really have (the template may define its own); this names the results folder
+        'volumes_per_vm': volumes_per_vm,
         'volume_size': args.min_vol_size or 'per VM template',
         'vm_memory': args.vm_memory,
         'vm_cpu_cores': args.vm_cpu_cores,
