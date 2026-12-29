@@ -763,7 +763,7 @@ def run_iteration(iteration: int, namespace: str, storage_class: str, args, logg
             snapshot_start = time.time()
             if not create_vm_snapshot(vm_name, snapshot_name, namespace, logger):
                 return False, None, f"Failed to create snapshot for VM {vm_name}"
-            if not wait_for_snapshot_ready(snapshot_name, namespace, logger=logger):
+            if not wait_for_snapshot_ready(snapshot_name, namespace, logger=logger, vm_name=vm_name):
                 return False, snapshot_name, f"Snapshot {snapshot_name} did not become ready"
             record('snapshot_ready', time.time() - snapshot_start)
             return True, snapshot_name, None

@@ -2726,7 +2726,7 @@ def create_vm_snapshot(vm_name: str, snapshot_name: str, namespace: str,
     """
     try:
         if logger:
-            logger.info(f"[{namespace}] Creating snapshot {snapshot_name} for VM {vm_name}")
+            logger.debug(f"[{namespace}] Creating snapshot {snapshot_name} for VM {vm_name}")
 
         # Create snapshot YAML
         snapshot_yaml = f"""apiVersion: snapshot.kubevirt.io/v1alpha1
@@ -2757,7 +2757,7 @@ spec:
             return False
 
         if logger:
-            logger.info(f"[{namespace}] Snapshot {snapshot_name} created")
+            logger.debug(f"[{namespace}] Snapshot {snapshot_name} created for VM {vm_name}")
         return True
 
     except Exception as e:
@@ -2767,9 +2767,14 @@ spec:
 
 
 def wait_for_snapshot_ready(snapshot_name: str, namespace: str, timeout: int = 600,
-                            poll_interval: int = 5, logger: Optional[logging.Logger] = None) -> bool:
+                            poll_interval: int = 5, logger: Optional[logging.Logger] = None,
+                            vm_name: Optional[str] = None) -> bool:
     """
     Wait for VirtualMachineSnapshot to be ready.
+
+    Only the ready result and a timeout are logged above DEBUG. While the snapshot
+    is not ready, each poll is logged at DEBUG with the VM being snapshotted and
+    the reported state, so a slow snapshot can be traced to its VM.
 
     Args:
         snapshot_name: Snapshot name
@@ -2777,11 +2782,14 @@ def wait_for_snapshot_ready(snapshot_name: str, namespace: str, timeout: int = 6
         timeout: Timeout in seconds
         poll_interval: Polling interval in seconds
         logger: Logger instance
+        vm_name: VM being snapshotted, named in the log lines
 
     Returns:
         True if snapshot is ready, False on timeout
     """
     start_time = time.time()
+    of_vm = f" (VM {vm_name})" if vm_name else ""
+    last_state = "no status reported yet"
 
     while time.time() - start_time < timeout:
         try:
@@ -2798,27 +2806,30 @@ def wait_for_snapshot_ready(snapshot_name: str, namespace: str, timeout: int = 6
 
                 if ready_to_use:
                     if logger:
-                        logger.info(f"[{namespace}] Snapshot {snapshot_name} is ready")
+                        logger.info(f"[{namespace}] Snapshot {snapshot_name} is ready{of_vm}, "
+                                    f"after {time.time() - start_time:.1f}s")
                     return True
 
-                # Check for errors
-                conditions = status.get('conditions', [])
-                for condition in conditions:
+                # Not ready yet: remember why, and log it at DEBUG only
+                last_state = f"phase {status.get('phase', 'unknown')}"
+                for condition in status.get('conditions', []):
                     if condition.get('type') == 'Ready' and condition.get('status') == 'False':
                         reason = condition.get('reason', 'Unknown')
                         message = condition.get('message', '')
-                        if logger:
-                            logger.warning(f"[{namespace}] Snapshot not ready: {reason} - {message}")
+                        last_state = f"{reason} - {message}" if message else reason
+                if logger:
+                    logger.debug(f"[{namespace}] Snapshot {snapshot_name}{of_vm} not ready: {last_state}")
 
             time.sleep(poll_interval)
 
         except Exception as e:
             if logger:
-                logger.error(f"[{namespace}] Error checking snapshot status: {e}")
+                logger.error(f"[{namespace}] Error checking snapshot {snapshot_name}{of_vm}: {e}")
             time.sleep(poll_interval)
 
     if logger:
-        logger.error(f"[{namespace}] Timeout waiting for snapshot {snapshot_name}")
+        logger.error(f"[{namespace}] Timeout waiting for snapshot {snapshot_name}{of_vm} "
+                     f"after {timeout}s (last state: {last_state})")
     return False
 
 

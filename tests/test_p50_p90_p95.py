@@ -92,6 +92,61 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("p99", csv_text.splitlines()[0])
 
 
+class SnapshotLoggingTests(unittest.TestCase):
+    """Waiting for a snapshot is quiet: DEBUG while not ready, INFO only when it is ready."""
+
+    @staticmethod
+    def _snapshot(ready, reason=None, message="", phase="InProgress"):
+        status = {"readyToUse": ready, "phase": phase}
+        if reason:
+            status["conditions"] = [{"type": "Ready", "status": "False", "reason": reason, "message": message}]
+        return (0, json.dumps({"status": status}), "")
+
+    def _wait(self, replies, timeout=600):
+        logger = mock.Mock()
+        with mock.patch.object(common, "run_kubectl_command", side_effect=replies), \
+                mock.patch.object(common.time, "sleep"):
+            ok = common.wait_for_snapshot_ready("vm-3-snapshot", "ns", timeout=timeout, poll_interval=0,
+                                                logger=logger, vm_name="vm-3")
+        return ok, logger
+
+    def test_not_ready_polls_are_debug_and_name_the_vm(self):
+        ok, logger = self._wait([self._snapshot(False, "Not ready", "volume snapshot in progress"),
+                                 self._snapshot(False, phase="InProgress"),
+                                 self._snapshot(True, phase="Succeeded")])
+        self.assertTrue(ok)
+        logger.warning.assert_not_called()
+        debug = [c.args[0] for c in logger.debug.call_args_list]
+        self.assertEqual(len(debug), 2)
+        self.assertIn("vm-3-snapshot (VM vm-3) not ready: Not ready - volume snapshot in progress", debug[0])
+        self.assertIn("not ready: phase InProgress", debug[1])
+        info = [c.args[0] for c in logger.info.call_args_list]
+        self.assertEqual(len(info), 1)
+        self.assertIn("Snapshot vm-3-snapshot is ready (VM vm-3)", info[0])
+
+    def test_timeout_is_an_error_with_the_vm_and_last_state(self):
+        ticks = iter([0, 0, 0, 1000])
+        logger = mock.Mock()
+        with mock.patch.object(common, "run_kubectl_command", return_value=self._snapshot(False, "Not ready", "waiting")), \
+                mock.patch.object(common.time, "sleep"), mock.patch.object(common.time, "time", side_effect=lambda: next(ticks)):
+            ok = common.wait_for_snapshot_ready("vm-3-snapshot", "ns", timeout=600, poll_interval=0,
+                                                logger=logger, vm_name="vm-3")
+        self.assertFalse(ok)
+        logger.warning.assert_not_called()
+        message = logger.error.call_args.args[0]
+        self.assertIn("(VM vm-3)", message)
+        self.assertIn("last state: Not ready - waiting", message)
+
+    def test_creating_a_snapshot_logs_at_debug(self):
+        logger = mock.Mock()
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = ("", "")
+        with mock.patch.object(common.subprocess, "Popen", return_value=proc):
+            self.assertTrue(common.create_vm_snapshot("vm-3", "vm-3-snapshot", "ns", logger))
+        logger.info.assert_not_called()
+        self.assertEqual(logger.debug.call_count, 2)
+
+
 class ChaosTests(unittest.TestCase):
     def test_summarize_durations(self):
         s = common.summarize_durations(SERIES)
