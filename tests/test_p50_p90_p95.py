@@ -66,7 +66,33 @@ class DiskOpsTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             disk_ops.print_summary({"hotplug": hp}, mock.Mock())
-        self.assertIn("P50/P90/P95/P99/Max Total: 5.00 / 9.00 / 10.00 / 10.00 / 10.00s", out.getvalue())
+        self.assertIn("P50/P90/P95/P99/Max Total:         5.00 / 9.00 / 10.00 / 10.00 / 10.00s", out.getvalue())
+        self.assertIn("P50/P90/P95/P99/Max Volume Ready:  5.00 / 9.00", out.getvalue())
+
+    def test_phase_wall_time_spans_first_start_to_last_end(self):
+        def row(op, start, end):
+            return {"namespace": f"n{start}", "operation": op, "success": True, "disks_attached": 1,
+                    "disks_validated": 1, "total_time": 5.0, "started_at": 1000 + start, "ended_at": 1000 + end}
+        rows = [row("hotplug", 0, 30), row("hotplug", 5, 50), row("hotplug", 10, 40),
+                row("coldplug", 50, 120), row("coldplug", 60, 200)]
+        summary = disk_ops.aggregate_results(rows, {})
+        self.assertEqual(summary["hotplug"]["wall_time"], 50)    # first start 0 -> last end 50, not a sum
+        self.assertEqual(summary["coldplug"]["wall_time"], 150)  # 50 -> 200
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            disk_ops.print_summary(summary, mock.Mock())
+        self.assertIn("Hotplug Phase Time: 50.00s (first VM start -> last VM done, all 3 VMs)", out.getvalue())
+        self.assertIn("Coldplug Phase Time: 150.00s", out.getvalue())
+
+    def test_phase_wall_time_absent_without_timestamps(self):
+        rows = [{"namespace": "n", "operation": "hotplug", "success": True, "disks_attached": 1,
+                 "disks_validated": 1, "total_time": 5.0}]
+        hp = disk_ops.aggregate_results(rows, {})["hotplug"]
+        self.assertIsNone(hp["wall_time"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            disk_ops.print_summary({"hotplug": hp}, mock.Mock())
+        self.assertNotIn("Phase Time", out.getvalue())
 
     def test_unplug_and_empty_sections(self):
         rows = [{"namespace": "n", "operation": "unplug", "success": True, "disks_removed": 1, "total_time": 3.0}]
@@ -446,6 +472,19 @@ class DashboardTests(unittest.TestCase):
             bare["per_vm_results"] = []
             (folder / "disk_ops_results.json").write_text(json.dumps(bare, default=str))
             self.assertNotIn("P50 / P90", self.dash.build_disk_ops_content(folder, "u"))
+
+    def test_disk_ops_dashboard_shows_phase_time_when_recorded(self):
+        rows = [{"namespace": "n", "operation": "hotplug", "success": True, "disks_attached": 1,
+                 "disks_validated": 1, "total_time": 5.0, "started_at": 100, "ended_at": 160}]
+        data = disk_ops.aggregate_results(rows, {})
+        with tempfile.TemporaryDirectory() as d:
+            folder = pathlib.Path(d)
+            (folder / "disk_ops_results.json").write_text(json.dumps(data, default=str))
+            self.assertIn("Phase Time (all VMs, first start to last done)</th><td>60.000 s",
+                          self.dash.build_disk_ops_content(folder, "u"))
+            del data["hotplug"]["wall_time"]
+            (folder / "disk_ops_results.json").write_text(json.dumps(data, default=str))
+            self.assertNotIn("Phase Time", self.dash.build_disk_ops_content(folder, "u"))
 
     def test_disk_ops_phase_rows(self):
         new = disk_ops.aggregate_results(

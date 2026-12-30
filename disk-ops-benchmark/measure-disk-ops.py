@@ -1404,6 +1404,7 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
         else:
             mode = "parallel" if args.parallel_attach else "sequential"
             logger.info(f"[{namespace}] Starting hotplug of {args.disks} disk(s) ({mode})...")
+            started_at = time.time()
             result = hotplug_disks(
                 namespace, vm_name, args.disks, args.disk_size,
                 args.storage_class, vm_ip, ssh_config,
@@ -1413,6 +1414,7 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
                 validation_interval=args.validation_interval,
                 baseline_timeout=args.baseline_timeout
             )
+            result["started_at"], result["ended_at"] = started_at, time.time()
             results.append(result)
 
             status = "✓" if result["success"] else "✗"
@@ -1429,6 +1431,7 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
     if args.operation in ['coldplug', 'all']:
         mode = "parallel" if args.parallel_attach else "sequential"
         logger.info(f"[{namespace}] Starting coldplug of {args.disks} disk(s) ({mode})...")
+        started_at = time.time()
         result = coldplug_disks(
             namespace, vm_name, args.disks, args.disk_size,
             args.storage_class, ssh_config,
@@ -1440,6 +1443,7 @@ def process_vm(namespace: str, vm_name: str, args, logger) -> List[Dict]:
             power_timeout=args.power_timeout,
             baseline_timeout=args.baseline_timeout
         )
+        result["started_at"], result["ended_at"] = started_at, time.time()
         results.append(result)
 
         status = "✓" if result["success"] else "✗"
@@ -1476,6 +1480,17 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
                 out[f"p{p}_{key}"] = percentile(vals, p) or 0
             out[f"max_{key}"] = percentile(vals, 100) or 0
         return out
+
+    def wall_time(lst):
+        """Seconds from the first VM starting the operation to the last VM finishing it.
+
+        This is the time the whole phase took (VMs run in parallel), not a per-VM
+        figure. It includes each VM's baseline read. None when the rows carry no
+        timestamps.
+        """
+        starts = [r["started_at"] for r in lst if r.get("started_at")]
+        ends = [r["ended_at"] for r in lst if r.get("ended_at")]
+        return round(max(ends) - min(starts), 3) if starts and ends else None
 
     def phase_stats(lst):
         """Per volume phase: avg/p50/p90/p95/p99/max of the time to reach it, across VMs."""
@@ -1514,6 +1529,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "avg_baseline_time": avg(hotplug_results, "baseline_time"),
             "avg_validation_time": avg(hotplug_results, "validation_time"),
             "avg_total_time": avg(hotplug_results, "total_time"),
+            "wall_time": wall_time(hotplug_results),
             **pct(hotplug_results, "api_attach_time", "volume_ready_time", "baseline_time", "validation_time", "total_time"),
             "phases": phase_stats(hotplug_results),
         } if hotplug_results else None,
@@ -1530,6 +1546,7 @@ def aggregate_results(all_results: List[Dict], config: Dict) -> Dict:
             "avg_baseline_time": avg(coldplug_results, "baseline_time"),
             "avg_validation_time": avg(coldplug_results, "validation_time"),
             "avg_total_time": avg(coldplug_results, "total_time"),
+            "wall_time": wall_time(coldplug_results),
             **pct(coldplug_results, "api_attach_time", "vm_boot_time", "volume_ready_time", "ssh_ready_time",
                   "baseline_time", "validation_time", "total_time"),
             "phases": phase_stats(coldplug_results),
@@ -1595,9 +1612,11 @@ def print_summary(results: Dict, logger):
         print(f"  Avg Volume Ready:  {hp['avg_volume_ready_time']:.2f}s")
         print(f"  Avg Baseline:      {hp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {hp['avg_total_time']:.2f}s")
-        print(f"  P50/P90/P95/P99/Max API:   {fmt_pct(hp, 'api_attach_time')}")
-        print(f"  P50/P90/P95/P99/Max Ready: {fmt_pct(hp, 'volume_ready_time')}")
-        print(f"  P50/P90/P95/P99/Max Total: {fmt_pct(hp, 'total_time')}")
+        if hp.get("wall_time") is not None:
+            print(f"  Hotplug Phase Time: {hp['wall_time']:.2f}s (first VM start -> last VM done, all {hp['count']} VMs)")
+        print(f"  P50/P90/P95/P99/Max API:           {fmt_pct(hp, 'api_attach_time')}")
+        print(f"  P50/P90/P95/P99/Max Volume Ready:  {fmt_pct(hp, 'volume_ready_time')}")
+        print(f"  P50/P90/P95/P99/Max Total:         {fmt_pct(hp, 'total_time')}")
         if hp.get("phases"):
             print("  Volume phases (slowest disk per VM, since the addvolume request; avg / P50 / P90 / P95 / P99 / Max, n = VMs where it was seen):")
             for phase, st in hp["phases"].items():
@@ -1617,10 +1636,12 @@ def print_summary(results: Dict, logger):
         print(f"  Avg SSH Ready:     {cp['avg_ssh_ready_time']:.2f}s (VMI Running -> guest accepts SSH)")
         print(f"  Avg Baseline:      {cp['avg_baseline_time']:.2f}s (guest disk read before; not in Total)")
         print(f"  Avg Total Time:    {cp['avg_total_time']:.2f}s")
-        print(f"  P50/P90/P95/P99/Max API:   {fmt_pct(cp, 'api_attach_time')}")
-        print(f"  P50/P90/P95/P99/Max Boot:  {fmt_pct(cp, 'vm_boot_time')}")
-        print(f"  P50/P90/P95/P99/Max Ready: {fmt_pct(cp, 'volume_ready_time')}")
-        print(f"  P50/P90/P95/P99/Max Total: {fmt_pct(cp, 'total_time')}")
+        if cp.get("wall_time") is not None:
+            print(f"  Coldplug Phase Time: {cp['wall_time']:.2f}s (first VM start -> last VM done, all {cp['count']} VMs)")
+        print(f"  P50/P90/P95/P99/Max API:           {fmt_pct(cp, 'api_attach_time')}")
+        print(f"  P50/P90/P95/P99/Max Boot:          {fmt_pct(cp, 'vm_boot_time')}")
+        print(f"  P50/P90/P95/P99/Max Volume Ready:  {fmt_pct(cp, 'volume_ready_time')}")
+        print(f"  P50/P90/P95/P99/Max Total:         {fmt_pct(cp, 'total_time')}")
         if cp.get("phases"):
             print("  Volume phases (slowest disk per VM, since virtctl start; avg / P50 / P90 / P95 / P99 / Max, n = VMs where it was seen):")
             for phase, st in cp["phases"].items():

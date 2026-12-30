@@ -1514,6 +1514,13 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         return (f"<tr><th>{label} {' / '.join(n for n, _ in cells)}</th>"
                 f"<td>{' / '.join(f'{v:.3f}' for _, v in cells)} s</td></tr>")
 
+    def wall_row(d):
+        """Time the whole phase took, first VM start to last VM done (not per VM)."""
+        wall = d.get("wall_time")
+        if wall is None:  # results saved before it was recorded
+            return ""
+        return f"<tr><th>Phase Time (all VMs, first start to last done)</th><td>{wall:.3f} s</td></tr>"
+
     # Operation summary tables
     def op_table(title, d, extra_rows=""):
         if not d:
@@ -1527,6 +1534,7 @@ def build_disk_ops_content(folder: Path, uid: str) -> str:
         {extra_rows}
         <tr><th>Avg Total Time</th><td>{d.get('avg_total_time', 0):.3f} s</td></tr>
         {pct_row('Total Time', d, 'total_time')}
+        {wall_row(d)}
         """
         return f"""
         <div class="col-md-4">

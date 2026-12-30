@@ -164,6 +164,14 @@ password-based (`--vm-user` / `--vm-password`).
 | `validation` | Checking the disks inside the guest over SSH | Guest visibility; small unless retries were needed |
 | `Total` | After the baseline: everything in the operation | End-to-end time. For coldplug it also includes the stop, PVC creation and the wait for the VM template to update, which are not reported separately |
 
+### Phase Time (whole phase, not per VM)
+
+`Hotplug Phase Time` and `Coldplug Phase Time` (`wall_time` in the results) are the time the whole phase took: from the first VM starting the operation to the last VM finishing it. Every other time in the summary is per VM. The phase time includes each VM's baseline read and is stored as `wall_time` in the `hotplug` and `coldplug` sections of the results JSON.
+
+- With `--operation all`, each worker does a VM's hotplug and then its coldplug. When `--concurrency` is lower than the VM count, a late VM's hotplug can overlap an early VM's coldplug, so the two phase times can overlap and should not be added together.
+- It depends on `--concurrency`: the same per-VM times give a longer phase at lower concurrency.
+- Results saved before this existed have no phase time, and the dashboard omits the row.
+
 ### Comparing hotplug and coldplug
 
 - **Storage cost:** hotplug `Volume Ready` against coldplug `Volume Ready`. Both include the node staging the volumes.
@@ -223,6 +231,7 @@ HOTPLUG:
   Avg API Time:      1.25s
   Avg Volume Ready:  3.50s
   Avg Total Time:    7.20s
+  Hotplug Phase Time: 38.40s (first VM start -> last VM done, all 10 VMs)
 
 COLDPLUG:
   Success Rate:      10/10 (100.0%)
@@ -231,6 +240,7 @@ COLDPLUG:
   Avg API Time:      0.80s
   Avg VM Boot Time:  45.00s
   Avg Total Time:    52.30s
+  Coldplug Phase Time: 96.10s (first VM start -> last VM done, all 10 VMs)
 ======================================================================
 ```
 
